@@ -171,11 +171,39 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     setGithubReleaseChecking(true);
     setGithubReleaseInfo(null);
     try {
-      const res = await fetch(resolveApiUrl(`/api/github/release?repo=${encodeURIComponent(trimmed)}`));
-      const data = await res.json();
+      let data: any = null;
+      try {
+        const res = await fetch(resolveApiUrl(`/api/github/release?repo=${encodeURIComponent(trimmed)}`));
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && ct.includes('application/json')) {
+          data = await res.json();
+        }
+      } catch {
+        // Fallback directly to GitHub public REST API (works inside Android APK)
+      }
+      if (!data) {
+        const ghRes = await fetch(`https://api.github.com/repos/${trimmed}/releases/latest`, {
+          headers: { Accept: 'application/vnd.github+json' }
+        });
+        if (ghRes.ok) {
+          const rel = await ghRes.json();
+          const apkAsset = Array.isArray(rel.assets)
+            ? rel.assets.find((a: any) => String(a?.name || '').toLowerCase().endsWith('.apk'))
+            : null;
+          data = {
+            success: true,
+            tag: rel.tag_name,
+            name: rel.name || rel.tag_name,
+            htmlUrl: rel.html_url,
+            apkUrl: apkAsset?.browser_download_url || rel.html_url
+          };
+        } else {
+          data = { success: false, error: `تعذر جلب إصدارات المستودع (HTTP ${ghRes.status}).` };
+        }
+      }
       setGithubReleaseInfo(data);
     } catch {
-      setGithubReleaseInfo({ success: false, error: 'تعذر الاتصال بالخادم لفحص مستودع GitHub.' });
+      setGithubReleaseInfo({ success: false, error: 'تعذر الاتصال بـ GitHub. تحقق من اتصال الإنترنت.' });
     } finally {
       setGithubReleaseChecking(false);
     }
@@ -465,7 +493,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               {!aiConfig.providersStatus?.gemini?.configured && !aiConfig.providersStatus?.openai?.configured ? (
                 <div className="w-full p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-[11px] text-amber-800 dark:text-amber-200 leading-relaxed">
                   يعمل التطبيق حالياً بالمحرك الطبي المحلي دون إنترنت. يمكنك إضافة مفاتيح Gemini أو OpenAI مباشرة في قسم{' '}
-                  <strong>AI PROVIDERS &amp; API MANAGEMENT</strong> أعلاه بعد تسجيل الدخول بحساب Google.
+                  <strong>AI PROVIDERS &amp; API MANAGEMENT</strong> أعلاه مباشرة دون الحاجة لتسجيل الدخول.
                 </div>
               ) : (
                 <div className="w-full p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 text-[11px] text-emerald-800 dark:text-emerald-200 leading-relaxed">

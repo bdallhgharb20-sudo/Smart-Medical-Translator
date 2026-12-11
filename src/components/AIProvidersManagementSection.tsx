@@ -37,6 +37,7 @@ import {
   PrimaryProviderMode
 } from '../core/ai/AIProviderManager';
 import { aiSettingsService } from '../core/ai/AISettingsService';
+import { isAndroidAppMode } from '../core/api/apiUrl';
 
 const OFFICIAL_URLS = {
   gemini: 'https://aistudio.google.com/app/apikey',
@@ -80,11 +81,6 @@ const KeySlotRow: React.FC<KeySlotRowProps> = ({
   }, [slot?.maskedKey, slot?.updatedAt]);
 
   const handleSave = async () => {
-    if (!isAuthenticated) {
-      setFeedback({ ok: false, text: 'يرجى تسجيل الدخول بحساب Google أولاً لحفظ المفاتيح في خزانتك المشفّرة.' });
-      onPromptSignIn();
-      return;
-    }
     setBusyAction('save');
     setFeedback(null);
     const res = await aiProviderManager.saveApiKey(slotId, draftKey, true);
@@ -98,11 +94,6 @@ const KeySlotRow: React.FC<KeySlotRowProps> = ({
   };
 
   const handleTest = async () => {
-    if (!isAuthenticated) {
-      setFeedback({ ok: false, text: 'يرجى تسجيل الدخول بحساب Google لاختبار المفاتيح الشخصية.' });
-      onPromptSignIn();
-      return;
-    }
     setBusyAction('test');
     setFeedback(null);
     const candidate = isEditing && draftKey.trim() ? draftKey.trim() : undefined;
@@ -352,7 +343,7 @@ export const AIProvidersManagementSection: React.FC = () => {
   const handleTestServerDefault = async (provider: 'gemini' | 'openai') => {
     setServerTestBusy(provider);
     setServerTestNote('');
-    const model = provider === 'gemini' ? 'gemini-4-hydrogen' : 'gpt-4o-mini';
+    const model = provider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini';
     const res = await aiSettingsService.testServerConnection(model);
     setServerTestBusy(null);
     setServerTestNote(res.message);
@@ -410,13 +401,12 @@ export const AIProvidersManagementSection: React.FC = () => {
               </div>
               <div>
                 <h3 className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white">
-                  تسجيل الدخول باستخدام Google (اختياري)
+                  حساب Google للمزامنة السحابية (اختياري 100%)
                 </h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                  يمكنك استخدام التطبيق والمحرك الطبي المحلي بالكامل دون تسجيل دخول. سجّل الدخول بحساب Google فقط عند الرغبة في حفظ مفاتيح Gemini و OpenAI الخاصة بك مشفّرة ومربوطة بحسابك.
-                </p>
-                <p className="text-[10px] text-slate-400 mt-1">
-                  نطلب الاسم والبريد والصورة فقط (OAuth Minimal Scopes) ولا نطلب أي صلاحيات غير ضرورية.
+                  {isAndroidAppMode()
+                    ? 'على تطبيق الأندرويد: يتم حفظ مفاتيح Gemini و OpenAI وتشغيل الإنترنت والذكاء الاصطناعي مباشرة على جهازك دون الحاجة لتسجيل الدخول.'
+                    : 'يمكنك حفظ واستخدام مفاتيح Gemini و OpenAI وتشغيل التطبيق بالكامل دون تسجيل دخول. تسجيل الدخول بحساب Google اختياري للمزامنة السحابية عبر المتصفح فقط.'}
                 </p>
               </div>
             </div>
@@ -442,6 +432,11 @@ export const AIProvidersManagementSection: React.FC = () => {
                   <span>تسجيل الخروج وفصل الحساب</span>
                 </button>
               </>
+            ) : isAndroidAppMode() ? (
+              <span className="min-h-[40px] px-3 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-xs font-bold inline-flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4" />
+                <span>العمل المباشر بدون تسجيل دخول مفعّل</span>
+              </span>
             ) : (
               <button
                 type="button"
@@ -450,7 +445,7 @@ export const AIProvidersManagementSection: React.FC = () => {
                 className="min-h-[44px] px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-2 shadow-xs"
               >
                 {isSigningIn ? <RefreshCw className="w-4 h-4 animate-spin" /> : <LogIn className="w-4 h-4" />}
-                <span>{isSigningIn ? 'جاري فتح Google...' : 'تسجيل الدخول باستخدام Google'}</span>
+                <span>{isSigningIn ? 'جاري فتح Google...' : 'تسجيل الدخول باستخدام Google (اختياري)'}</span>
               </button>
             )}
           </div>
@@ -508,8 +503,8 @@ export const AIProvidersManagementSection: React.FC = () => {
           </div>
 
           {!user && (
-            <span className="text-[11px] font-bold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg px-2.5 py-1 self-start">
-              سجّل الدخول بحساب Google لحفظ مفاتيحك
+            <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-lg px-2.5 py-1 self-start">
+              الحفظ والاختبار المباشر مفعّل (بدون تسجيل دخول)
             </span>
           )}
         </div>

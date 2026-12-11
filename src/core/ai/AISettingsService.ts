@@ -1,7 +1,14 @@
-export type GeminiModelId = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite' | 'gemini-3.1-flash-lite';
+export type GeminiModelId =
+  | 'gemini-2.5-flash'
+  | 'gemini-2.5-pro'
+  | 'gemini-2.0-flash'
+  | 'gemini-4-hydrogen'
+  | 'gemini-3.5-flash-lite'
+  | 'gemini-3.1-flash-lite';
 export type OpenAIModelId = 'gpt-4o' | 'gpt-4o-mini' | 'gpt-4.1';
 export type AIModelId = GeminiModelId | OpenAIModelId;
-import { resolveApiUrl } from '../api/apiUrl';
+import { hasBackendServer, resolveApiUrl } from '../api/apiUrl';
+import { loadLocalVault, persistLocalVault, testKeyLiveDirect } from './DirectClientAI';
 
 export type AIProviderId = 'gemini' | 'openai' | 'offline_only';
 
@@ -30,14 +37,19 @@ export interface GeminiModelOption {
 
 export const SUPPORTED_GEMINI_MODELS: GeminiModelOption[] = [
   {
-    id: 'gemini-4-hydrogen',
-    labelAr: 'Gemini 4 Hydrogen (القياسي)',
-    subtitleAr: 'متوازن وفائق الدقة للترجمة السريرية وشرح المحاضرات'
+    id: 'gemini-2.5-flash',
+    labelAr: 'Gemini 2.5 Flash (القياسي)',
+    subtitleAr: 'سريع وفائق الدقة للترجمة السريرية وشرح المحاضرات والصور'
   },
   {
-    id: 'gemini-3.5-flash-lite',
-    labelAr: 'Gemini 3.5 Flash Lite (السريع)',
-    subtitleAr: 'استجابة فورية وخفيفة لاختبارات المفردات والنصوص الطويلة'
+    id: 'gemini-2.5-pro',
+    labelAr: 'Gemini 2.5 Pro (المتقدم)',
+    subtitleAr: 'تحليل أكاديمي وسريري عميق للملازم والأسئلة المعقدة'
+  },
+  {
+    id: 'gemini-2.0-flash',
+    labelAr: 'Gemini 2.0 Flash (الخفيف)',
+    subtitleAr: 'استجابة فورية وخفيفة للمفردات والنصوص الطويلة'
   }
 ];
 
@@ -198,7 +210,7 @@ const STORAGE_KEY = 'smt_ai_config';
 const PREFS_STORAGE_KEY = 'smt_translation_prefs';
 
 const DEFAULT_PROVIDERS_STATUS: ProvidersStatus = {
-  gemini: { configured: false, models: ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] },
+  gemini: { configured: false, models: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'] },
   openai: { configured: false, models: ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1'] }
 };
 
@@ -214,7 +226,7 @@ const DEFAULT_PREFS: TranslationPreferences = {
 class AISettingsService {
   private config: AIConfig = {
     provider: 'gemini',
-    model: 'gemini-4-hydrogen',
+    model: 'gemini-2.5-flash',
     preferOffline: false,
     serverAvailable: false,
     isValidated: false,
@@ -253,10 +265,11 @@ class AISettingsService {
 
   private sanitizeModel(model?: string): AIModelId {
     if (this.isOpenAIModel(model)) return model;
-    if (model === 'gemini-3.5-flash-lite' || model === 'gemini-3.1-flash-lite') {
-      return 'gemini-3.5-flash-lite';
+    if (model === 'gemini-2.5-pro') return 'gemini-2.5-pro';
+    if (model === 'gemini-2.0-flash' || model === 'gemini-3.5-flash-lite' || model === 'gemini-3.1-flash-lite') {
+      return 'gemini-2.0-flash';
     }
-    return 'gemini-4-hydrogen';
+    return 'gemini-2.5-flash';
   }
 
   private load() {
@@ -495,57 +508,72 @@ class AISettingsService {
   }
 
   public async checkServerAvailability(): Promise<boolean> {
-    try {
-      const res = await fetch(resolveApiUrl('/api/ai/status'));
-      if (!res.ok) return false;
-      const data = await res.json();
-      const geminiConfigured = Boolean(data.providers?.gemini?.configured ?? data.serverConfigured);
-      const openaiConfigured = Boolean(data.providers?.openai?.configured);
-      const available = geminiConfigured || openaiConfigured;
+    const localVault = loadLocalVault();
+    const localGemini = Boolean(localVault.gemini_1?.rawKey || localVault.gemini_2?.rawKey);
+    const localOpenAI = Boolean(localVault.openai_1?.rawKey || localVault.openai_2?.rawKey);
+    const localAnyValid = Object.values(localVault).some((s) => s?.status === 'valid');
 
-      if (data.isQuotaExceeded && data.retryAfterSeconds) {
-        this.markQuotaExceeded(data.retryAfterSeconds);
-      }
+    let serverGemini = false;
+    let serverOpenAI = false;
+    let data: any = null;
 
-      let nextModel = this.config.model;
-      let nextProvider: AIProviderId = this.config.preferOffline
-        ? 'offline_only'
-        : this.isOpenAIModel(nextModel)
-          ? 'openai'
-          : 'gemini';
-
-      if (!this.config.preferOffline) {
-        if (this.isOpenAIModel(nextModel) && !openaiConfigured && geminiConfigured) {
-          nextModel = 'gemini-4-hydrogen';
-          nextProvider = 'gemini';
-        } else if (!this.isOpenAIModel(nextModel) && !geminiConfigured && openaiConfigured) {
-          nextModel = 'gpt-4o-mini';
-          nextProvider = 'openai';
-        }
-      }
-
-      this.config = {
-        ...this.config,
-        provider: nextProvider,
-        model: nextModel,
-        serverAvailable: available,
-        isValidated: available ? this.config.isValidated : false,
-        providersStatus: {
-          gemini: {
-            configured: geminiConfigured,
-            models: data.providers?.gemini?.models || ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']
-          },
-          openai: {
-            configured: openaiConfigured,
-            models: data.providers?.openai?.models || ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1']
+    if (hasBackendServer()) {
+      try {
+        const res = await fetch(resolveApiUrl('/api/ai/status'));
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          data = await res.json();
+          serverGemini = Boolean(data.providers?.gemini?.configured ?? data.serverConfigured);
+          serverOpenAI = Boolean(data.providers?.openai?.configured);
+          if (data.isQuotaExceeded && data.retryAfterSeconds) {
+            this.markQuotaExceeded(data.retryAfterSeconds);
           }
         }
-      };
-      this.persist();
-      return available;
-    } catch {
-      return false;
+      } catch {
+        // Standalone offline/APK mode - proceed with local keys
+      }
     }
+
+    const geminiConfigured = localGemini || serverGemini;
+    const openaiConfigured = localOpenAI || serverOpenAI;
+    const available = geminiConfigured || openaiConfigured;
+
+    let nextModel = this.config.model;
+    let nextProvider: AIProviderId = this.config.preferOffline
+      ? 'offline_only'
+      : this.isOpenAIModel(nextModel)
+        ? 'openai'
+        : 'gemini';
+
+    if (!this.config.preferOffline) {
+      if (this.isOpenAIModel(nextModel) && !openaiConfigured && geminiConfigured) {
+        nextModel = 'gemini-2.5-flash';
+        nextProvider = 'gemini';
+      } else if (!this.isOpenAIModel(nextModel) && !geminiConfigured && openaiConfigured) {
+        nextModel = 'gpt-4o-mini';
+        nextProvider = 'openai';
+      }
+    }
+
+    this.config = {
+      ...this.config,
+      provider: nextProvider,
+      model: nextModel,
+      serverAvailable: available,
+      isValidated: available ? (this.config.isValidated || localAnyValid) : false,
+      providersStatus: {
+        gemini: {
+          configured: geminiConfigured,
+          models: data?.providers?.gemini?.models || ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash']
+        },
+        openai: {
+          configured: openaiConfigured,
+          models: data?.providers?.openai?.models || ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1']
+        }
+      }
+    };
+    this.persist();
+    return available;
   }
 
   public subscribe(fn: (config: AIConfig) => void): () => void {
@@ -571,13 +599,70 @@ class AISettingsService {
     const targetModel = this.sanitizeModel(model || this.config.model);
     const targetProvider: 'gemini' | 'openai' = this.isOpenAIModel(targetModel) ? 'openai' : 'gemini';
 
+    // 1. If local key exists for this provider, test it directly via official provider API
+    const localVault = loadLocalVault();
+    const localSlot =
+      targetProvider === 'openai'
+        ? localVault.openai_1 || localVault.openai_2
+        : localVault.gemini_1 || localVault.gemini_2;
+
+    if (localSlot?.rawKey) {
+      const live = await testKeyLiveDirect({
+        provider: targetProvider,
+        apiKey: localSlot.rawKey,
+        model: targetModel
+      });
+      const nowIso = new Date().toISOString().slice(0, 40);
+      localVault[localSlot.slotId] = {
+        ...localSlot,
+        status: live.status,
+        statusMessage: live.message.slice(0, 240),
+        lastTestedAt: nowIso,
+        updatedAt: nowIso
+      };
+      persistLocalVault(localVault);
+
+      const nextStatus: ProvidersStatus = {
+        gemini: { ...this.config.providersStatus.gemini },
+        openai: { ...this.config.providersStatus.openai }
+      };
+      nextStatus[targetProvider].configured = true;
+
+      this.config = {
+        ...this.config,
+        provider: targetProvider,
+        model: targetModel,
+        preferOffline: false,
+        serverAvailable: true,
+        isValidated: live.valid,
+        lastTestedAt: Date.now(),
+        providersStatus: nextStatus
+      };
+      this.persist();
+      return { success: live.valid, message: live.message };
+    }
+
+    // 2. Otherwise check backend server if available
+    if (!hasBackendServer()) {
+      return {
+        success: false,
+        message: `لا يوجد مفتاح ${targetProvider === 'openai' ? 'OpenAI' : 'Gemini'} محفوظ بعد. أضف مفتاحك في الحقل المخصص أعلاه أو في الإعدادات.`
+      };
+    }
+
     try {
       const response = await fetch(resolveApiUrl('/api/ai/test-key'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model: targetModel })
       });
-
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        return {
+          success: false,
+          message: 'الخادم الوسيط غير متاح هنا. أضف مفتاح Gemini أو OpenAI الشخصي للعمل مباشرة عبر الإنترنت.'
+        };
+      }
       const data = await response.json();
       this.handleServerAiResponse(data);
 
@@ -587,7 +672,6 @@ class AISettingsService {
           openai: { ...this.config.providersStatus.openai }
         };
         nextStatus[targetProvider].configured = true;
-
         this.config = {
           ...this.config,
           provider: targetProvider,
@@ -612,7 +696,6 @@ class AISettingsService {
       if (data.needsServerKey) {
         nextStatus[targetProvider].configured = false;
       }
-
       this.config = {
         ...this.config,
         model: targetModel,
@@ -620,7 +703,6 @@ class AISettingsService {
         providersStatus: nextStatus
       };
       this.persist();
-
       return {
         success: false,
         message: data.error || 'تعذر التحقق من اتصال الذكاء الاصطناعي عبر الخادم الوسيط.'
@@ -628,7 +710,7 @@ class AISettingsService {
     } catch (err: any) {
       return {
         success: false,
-        message: `فشل الاتصال بالخادم الوسيط: ${err.message || 'خطأ في الشبكة'}`
+        message: `تعذر الاتصال بالخادم: ${err.message || 'تحقق من الإنترنت أو أضف مفتاحك الشخصي مباشرة'}`
       };
     }
   }

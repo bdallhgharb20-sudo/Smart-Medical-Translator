@@ -18,6 +18,7 @@ import {
   handleFirestoreError,
   OperationType
 } from '../../firebase';
+import { isAndroidAppMode } from '../api/apiUrl';
 
 export interface AuthContextValue {
   user: User | null;
@@ -135,6 +136,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const signInWithGoogle = useCallback(async (): Promise<boolean> => {
     setIsSigningIn(true);
     setAuthError(null);
+    if (isAndroidAppMode()) {
+      setIsSigningIn(false);
+      setAuthError(
+        'تسجيل الدخول بحساب Google غير مطلوب على تطبيق الأندرويد (تمنع Google النوافذ المنبثقة داخل WebView). يمكنك إضافة مفاتيح Gemini و OpenAI وتشغيل الإنترنت والذكاء الاصطناعي مباشرة بدون تسجيل دخول.'
+      );
+      return false;
+    }
     try {
       const cred = await signInWithPopup(auth, googleProvider);
       if (cred.user) {
@@ -146,11 +154,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         setAuthError('تم إلغاء نافذة تسجيل الدخول بحساب Google قبل إكمالها.');
       } else if (code === 'auth/popup-blocked') {
-        setAuthError('تم حظر نافذة تسجيل الدخول المنبثقة من المتصفح. اسمح بالنوافذ المنبثقة لهذا الموقع ثم أعد المحاولة.');
+        setAuthError('تم حظر نافذة تسجيل الدخول المنبثقة. يمكنك متابعة حفظ مفاتيحك مباشرة على الجهاز دون الحاجة لتسجيل الدخول.');
+      } else if (code === 'auth/unauthorized-domain' || code === 'auth/operation-not-supported-in-this-environment') {
+        setAuthError('هذا النطاق غير مفعّل لـ Google OAuth حالياً. يمكنك حفظ واستخدام مفاتيح API مباشرة بدون تسجيل دخول.');
       } else if (code === 'auth/network-request-failed') {
         setAuthError('تعذر الاتصال بخدمة Google للمصادقة. تحقق من الاتصال بالإنترنت.');
       } else {
-        setAuthError('تعذر إكمال تسجيل الدخول بحساب Google حالياً. يواصل التطبيق العمل محلياً أو عبر مفاتيح الخادم.');
+        setAuthError('تعذر إكمال تسجيل الدخول بحساب Google حالياً. جميع الميزات ومفاتيح API تعمل مباشرة بدونه.');
       }
       return false;
     } finally {

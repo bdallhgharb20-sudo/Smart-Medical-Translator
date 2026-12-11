@@ -11,7 +11,7 @@ import {
   Cpu,
   Bot,
   KeyRound
-} from 'lucide-react';
+, Eye, EyeOff, Check } from 'lucide-react';
 import {
   aiSettingsService,
   AIConfig,
@@ -19,6 +19,7 @@ import {
   SUPPORTED_GEMINI_MODELS,
   SUPPORTED_OPENAI_MODELS
 } from '../core/ai/AISettingsService';
+import { aiProviderManager, KeySlotId } from '../core/ai/AIProviderManager';
 
 interface AIKeyConfigModalProps {
   isOpen: boolean;
@@ -31,6 +32,9 @@ export const AIKeyConfigModal: React.FC<AIKeyConfigModalProps> = ({ isOpen, onCl
   const [selectedModel, setSelectedModel] = useState<AIModelId>(aiSettingsService.getModel());
   const [testingProvider, setTestingProvider] = useState<'active' | 'gemini' | 'openai' | null>(null);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
+  const [quickApiKey, setQuickApiKey] = useState<string>('');
+  const [showQuickKey, setShowQuickKey] = useState<boolean>(false);
+  const [savingQuickKey, setSavingQuickKey] = useState<boolean>(false);
 
   useEffect(() => {
     if (isOpen) {
@@ -52,12 +56,7 @@ export const AIKeyConfigModal: React.FC<AIKeyConfigModalProps> = ({ isOpen, onCl
 
     let modelToTest: AIModelId = selectedModel;
     if (target === 'gemini') {
-      modelToTest =
-        selectedModel === 'gemini-4-hydrogen' ||
-        selectedModel === 'gemini-3.5-flash-lite' ||
-        selectedModel === 'gemini-3.1-flash-lite'
-          ? selectedModel
-          : 'gemini-4-hydrogen';
+      modelToTest = selectedModel.startsWith('gemini-') ? selectedModel : 'gemini-2.5-flash';
     } else if (target === 'openai') {
       modelToTest =
         selectedModel === 'gpt-4o' || selectedModel === 'gpt-4o-mini' || selectedModel === 'gpt-4.1'
@@ -72,6 +71,39 @@ export const AIKeyConfigModal: React.FC<AIKeyConfigModalProps> = ({ isOpen, onCl
     setConfig(updated);
     if (result.success) {
       setSelectedModel(modelToTest);
+    }
+  };
+
+  const handleQuickSaveKey = async () => {
+    const cleaned = quickApiKey.trim();
+    if (!cleaned) {
+      setTestResult({ success: false, message: 'يرجى لصق مفتاح API أولاً.' });
+      return;
+    }
+    const targetSlot: KeySlotId = cleaned.startsWith('sk-')
+      ? 'openai_1'
+      : cleaned.startsWith('AIza')
+        ? 'gemini_1'
+        : isSelectedOpenAI
+          ? 'openai_1'
+          : 'gemini_1';
+    setSavingQuickKey(true);
+    setTestResult(null);
+    const res = await aiProviderManager.saveApiKey(targetSlot, cleaned, true);
+    setSavingQuickKey(false);
+    setTestResult({ success: res.success, message: res.message });
+    if (res.success) {
+      setQuickApiKey('');
+      if (targetSlot === 'openai_1' && !isSelectedOpenAI) {
+        setSelectedModel('gpt-4o-mini');
+        aiSettingsService.setModel('gpt-4o-mini');
+      } else if (targetSlot === 'gemini_1' && isSelectedOpenAI) {
+        setSelectedModel('gemini-2.5-flash');
+        aiSettingsService.setModel('gemini-2.5-flash');
+      } else {
+        aiSettingsService.setModel(selectedModel);
+      }
+      setConfig(aiSettingsService.getConfig());
     }
   };
 
@@ -144,7 +176,7 @@ export const AIKeyConfigModal: React.FC<AIKeyConfigModalProps> = ({ isOpen, onCl
                   : 'يعمل التطبيق بالمحرك الطبي المحلي مع إمكانية فحص الخادم الوسيط'}
               </p>
               <p className="text-[11px] opacity-80 leading-relaxed">
-                تتم معالجة طلبات Gemini و ChatGPT حصرياً عبر الخادم الوسيط الآمن (/api/ai/*) لحماية مفاتيح الوصول، دون تخزين أي مفاتيح داخل المتصفح.
+                يمكنك لصق مفتاح Gemini أو OpenAI مباشرة أدناه للاتصال الفوري بالإنترنت من جهازك دون الحاجة لتسجيل الدخول بحساب Google.
               </p>
             </div>
           </div>
@@ -322,6 +354,47 @@ export const AIKeyConfigModal: React.FC<AIKeyConfigModalProps> = ({ isOpen, onCl
               <span className="leading-relaxed">{testResult.message}</span>
             </div>
           )}
+
+          {/* Direct Quick API Key Input (Works without Google Sign-In) */}
+          <div className="p-4 rounded-2xl border border-blue-200 dark:border-blue-900 bg-blue-50/40 dark:bg-blue-950/20 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                <KeyRound className="w-4 h-4 text-blue-600" />
+                <span>إضافة مفتاح API مباشرة (Gemini أو OpenAI — بدون تسجيل دخول)</span>
+              </label>
+            </div>
+            <div className="flex flex-col sm:flex-row items-stretch gap-2">
+              <div className="relative flex-1">
+                <input
+                  type={showQuickKey ? 'text' : 'password'}
+                  value={quickApiKey}
+                  onChange={(e) => setQuickApiKey(e.target.value)}
+                  dir="ltr"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="AIza... (Gemini) أو sk-... (OpenAI)"
+                  className="w-full min-h-[42px] pl-10 pr-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-slate-100 focus:border-blue-500 outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowQuickKey((s) => !s)}
+                  aria-label={showQuickKey ? 'إخفاء المفتاح' : 'إظهار المفتاح'}
+                  className="absolute left-1 top-1/2 -translate-y-1/2 min-h-[34px] min-w-[34px] flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  {showQuickKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={handleQuickSaveKey}
+                disabled={savingQuickKey || !quickApiKey.trim()}
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-1.5 shrink-0"
+              >
+                {savingQuickKey ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                <span>{savingQuickKey ? 'جاري الفحص والحفظ...' : 'حفظ واختبار المفتاح'}</span>
+              </button>
+            </div>
+          </div>
 
           {/* Personal Keys Vault & Server Secrets Guide */}
           <div className="p-4 bg-slate-100 dark:bg-slate-800/60 rounded-2xl text-[11px] text-slate-600 dark:text-slate-300 space-y-2 border border-slate-200 dark:border-slate-800">

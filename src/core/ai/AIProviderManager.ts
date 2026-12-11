@@ -11,8 +11,19 @@ import {
 } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
 import { auth, db, handleFirestoreError, OperationType } from '../../firebase';
-import { resolveApiUrl } from '../api/apiUrl';
+import { hasBackendServer, resolveApiUrl } from '../api/apiUrl';
 import { aiSettingsService, AIModelId } from './AISettingsService';
+import {
+  cleanAndValidateApiKey,
+  DirectSlotId,
+  executeDirectChat,
+  executeDirectProcess,
+  loadLocalVault,
+  LocalVaultKeySlot,
+  maskApiKey,
+  persistLocalVault,
+  testKeyLiveDirect
+} from './DirectClientAI';
 
 export type KeySlotId = 'gemini_1' | 'gemini_2' | 'openai_1' | 'openai_2';
 export type AIProviderType = 'gemini' | 'openai';
@@ -79,6 +90,7 @@ export interface AIProviderManagerSnapshot {
 
 const GUEST_ROUTING_KEY = 'smt_ai_routing_prefs_v1';
 const GUEST_USAGE_KEY = 'smt_ai_guest_usage_v1';
+const GUEST_DIAG_KEY = 'smt_ai_guest_diag_v1';
 
 function todayIsoDate(): string {
   return new Date().toISOString().slice(0, 10);
@@ -158,43 +170,33 @@ export function validateApiKeyFormat(
   provider: AIProviderType,
   rawKey: string
 ): { valid: boolean; cleaned: string; error?: string } {
-  const cleaned = (rawKey || '').trim();
-  if (!cleaned) {
-    return { valid: false, cleaned: '', error: 'لا يمكن حفظ مفتاح فارغ. يرجى إدخال المفتاح كاملاً.' };
-  }
-  if (/\s/.test(cleaned)) {
-    return { valid: false, cleaned, error: 'المفتاح غير صالح لاحتوائه على مسافات أو أسطر فارغة.' };
-  }
-  if (provider === 'gemini') {
-    if (!cleaned.startsWith('AIza') || cleaned.length < 24 || cleaned.length > 180) {
-      return {
-        valid: false,
-        cleaned,
-        error: 'صيغة مفتاح Gemini غير صالحة. يجب أن يبدأ المفتاح بـ AIza ولا يقل عن 24 حرفاً.'
-      };
-    }
-    if (!/^[A-Za-z0-9_-]+$/.test(cleaned)) {
-      return { valid: false, cleaned, error: 'مفتاح Gemini يحتوي على رموز غير مسموح بها.' };
-    }
-  } else {
-    if (!cleaned.startsWith('sk-') || cleaned.length < 24 || cleaned.length > 260) {
-      return {
-        valid: false,
-        cleaned,
-        error: 'صيغة مفتاح OpenAI غير صالحة. يجب أن يبدأ المفتاح بـ sk- ولا يقل عن 24 حرفاً.'
-      };
-    }
-    if (!/^[A-Za-z0-9._-]+$/.test(cleaned)) {
-      return { valid: false, cleaned, error: 'مفتاح OpenAI يحتوي على رموز غير مسموح بها.' };
-    }
-  }
-  return { valid: true, cleaned };
+  return cleanAndValidateApiKey(provider, rawKey);
+}
+
+function localSlotToEncryptedSlot(localSlot: LocalVaultKeySlot): EncryptedApiKeySlot {
+  return {
+    ownerId: 'local_device',
+    slotId: localSlot.slotId,
+    provider: localSlot.provider,
+    maskedKey: localSlot.maskedKey,
+    encryptedPayload: 'LOCAL_DEVICE_KEY',
+    status: localSlot.status,
+    statusMessage: localSlot.statusMessage,
+    lastTestedAt: localSlot.lastTestedAt,
+    updatedAt: localSlot.updatedAt
+  };
 }
 
 class AIProviderManager {
   private uid: string | null = null;
   private unsubProfile: Unsubscribe | null = null;
   private unsubKeys: Unsubscribe | null = null;
+  private localVault: Record<DirectSlotId, LocalVaultKeySlot | null> = {
+    gemini_1: null,
+    gemini_2: null,
+    openai_1: null,
+    openai_2: null
+  };
   private slots: Record<KeySlotId, EncryptedApiKeySlot | null> = {
     gemini_1: null,
     gemini_2: null,
@@ -213,14 +215,8 @@ class AIProviderManager {
 
   constructor() {
     if (typeof window !== 'undefined') {
-      // Remove any legacy unsafe keys if ever existed
-      try {
-        localStorage.removeItem('smt_ai_api_key');
-        localStorage.removeItem('gemini_api_key');
-        localStorage.removeItem('openai_api_key');
-      } catch {
-        // ignore
-      }
+      this.loadGuestDiag();
+      this.reloadLocalVaultIntoSlots();
 
       onAuthStateChanged(auth, (user) => {
         this.bindUser(user?.uid ?? null);
@@ -234,6 +230,61 @@ class AIProviderManager {
     }
   }
 
+  private loadGuestDiag() {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      const raw = localStorage.getItem(GUEST_DIAG_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        this.lastActiveProvider = typeof parsed.lastActiveProvider === 'string' ? parsed.lastActiveProvider : '';
+        this.lastConnectionError = typeof parsed.lastConnectionError === 'string' ? parsed.lastConnectionError : '';
+        this.lastTestedAt = typeof parsed.lastTestedAt === 'string' ? parsed.lastTestedAt : '';
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private persistGuestDiag() {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      localStorage.setItem(
+        GUEST_DIAG_KEY,
+        JSON.stringify({
+          lastActiveProvider: this.lastActiveProvider,
+          lastConnectionError: this.lastConnectionError,
+          lastTestedAt: this.lastTestedAt
+        })
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  private reloadLocalVaultIntoSlots() {
+    this.localVault = loadLocalVault();
+    const merged: Record<KeySlotId, EncryptedApiKeySlot | null> = { ...this.slots };
+    for (const k of ['gemini_1', 'gemini_2', 'openai_1', 'openai_2'] as KeySlotId[]) {
+      const localItem = this.localVault[k];
+      if (localItem) {
+        merged[k] = localSlotToEncryptedSlot(localItem);
+      } else if (!this.uid) {
+        merged[k] = null;
+      }
+    }
+    this.slots = merged;
+    this.syncVaultAvailabilityToAISettings();
+  }
+
+  private syncVaultAvailabilityToAISettings() {
+    const gHas = Boolean(this.slots.gemini_1 || this.slots.gemini_2);
+    const oHas = Boolean(this.slots.openai_1 || this.slots.openai_2);
+    const anyValid = [this.slots.gemini_1, this.slots.gemini_2, this.slots.openai_1, this.slots.openai_2].some(
+      (s) => s?.status === 'valid'
+    );
+    aiSettingsService.syncUserVaultAvailability(gHas, oHas, anyValid);
+  }
+
   private bindUser(nextUid: string | null) {
     if (this.uid === nextUid) return;
     if (this.unsubProfile) {
@@ -244,16 +295,13 @@ class AIProviderManager {
       this.unsubKeys();
       this.unsubKeys = null;
     }
-
     this.uid = nextUid;
-    this.slots = { gemini_1: null, gemini_2: null, openai_1: null, openai_2: null };
 
     if (!nextUid) {
       this.routing = getDefaultRouting();
       this.usage = getDefaultUsage();
-      this.lastActiveProvider = '';
-      this.lastConnectionError = '';
-      this.lastTestedAt = '';
+      this.loadGuestDiag();
+      this.reloadLocalVaultIntoSlots();
       this.isSyncing = false;
       this.notify();
       return;
@@ -271,7 +319,6 @@ class AIProviderManager {
           const data = snapshot.data() as Record<string, any>;
           const today = todayIsoDate();
           const sameDay = data.dailyUsageDate === today;
-
           this.routing = {
             primaryProvider: ['gemini', 'openai', 'manual'].includes(data.primaryProvider)
               ? data.primaryProvider
@@ -282,7 +329,6 @@ class AIProviderManager {
             geminiKeyPriority: data.geminiKeyPriority === 'key_2_first' ? 'key_2_first' : 'key_1_first',
             openaiKeyPriority: data.openaiKeyPriority === 'key_2_first' ? 'key_2_first' : 'key_1_first'
           };
-
           this.usage = {
             dailyRequestLimit: Math.max(0, Math.floor(Number(data.dailyRequestLimit) || 0)),
             dailyRequestsUsed: sameDay ? Math.max(0, Math.floor(Number(data.dailyRequestsUsed) || 0)) : 0,
@@ -293,11 +339,9 @@ class AIProviderManager {
             estimatedTokens: Math.max(0, Math.floor(Number(data.estimatedTokens) || 0)),
             estimatedCostUsd: Math.max(0, Number(data.estimatedCostUsd) || 0)
           };
-
           this.lastActiveProvider = typeof data.lastActiveProvider === 'string' ? data.lastActiveProvider : '';
           this.lastConnectionError = typeof data.lastConnectionError === 'string' ? data.lastConnectionError : '';
           this.lastTestedAt = typeof data.lastTestedAt === 'string' ? data.lastTestedAt : '';
-
           this.syncActiveModelWithAISettings();
         }
         this.notify();
@@ -305,7 +349,7 @@ class AIProviderManager {
       (err) => {
         this.isSyncing = false;
         this.notify();
-        handleFirestoreError(err, OperationType.GET, userPath);
+        console.warn('Firestore profile listener notice:', err, userPath);
       }
     );
 
@@ -314,6 +358,7 @@ class AIProviderManager {
     this.unsubKeys = onSnapshot(
       keysQuery,
       (snap) => {
+        this.localVault = loadLocalVault();
         const nextSlots: Record<KeySlotId, EncryptedApiKeySlot | null> = {
           gemini_1: null,
           gemini_2: null,
@@ -326,17 +371,17 @@ class AIProviderManager {
             nextSlots[d.slotId] = d;
           }
         });
+        for (const k of ['gemini_1', 'gemini_2', 'openai_1', 'openai_2'] as KeySlotId[]) {
+          if (!nextSlots[k] && this.localVault[k]) {
+            nextSlots[k] = localSlotToEncryptedSlot(this.localVault[k]!);
+          }
+        }
         this.slots = nextSlots;
-        const gHas = Boolean(nextSlots.gemini_1 || nextSlots.gemini_2);
-        const oHas = Boolean(nextSlots.openai_1 || nextSlots.openai_2);
-        const anyValid = [nextSlots.gemini_1, nextSlots.gemini_2, nextSlots.openai_1, nextSlots.openai_2].some(
-          (s) => s?.status === 'valid'
-        );
-        aiSettingsService.syncUserVaultAvailability(gHas, oHas, anyValid);
+        this.syncVaultAvailabilityToAISettings();
         this.notify();
       },
       (err) => {
-        handleFirestoreError(err, OperationType.LIST, keysPath);
+        console.warn('Firestore keys listener notice:', err, keysPath);
       }
     );
   }
@@ -344,27 +389,23 @@ class AIProviderManager {
   private syncActiveModelWithAISettings() {
     const cfg = aiSettingsService.getConfig();
     if (cfg.preferOffline) return;
-
     const targetProvider =
       this.routing.primaryProvider === 'manual'
         ? this.routing.manualProvider
         : this.routing.primaryProvider;
-
     const currentIsOpenAI = ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1'].includes(cfg.model);
     if (targetProvider === 'openai' && !currentIsOpenAI) {
       aiSettingsService.setModel('gpt-4o-mini');
     } else if (targetProvider === 'gemini' && currentIsOpenAI) {
-      aiSettingsService.setModel('gemini-4-hydrogen');
+      aiSettingsService.setModel('gemini-2.5-flash');
     }
   }
 
   public getSnapshot(): AIProviderManagerSnapshot {
     const geminiSlots = [this.slots.gemini_1, this.slots.gemini_2].filter(Boolean) as EncryptedApiKeySlot[];
     const openaiSlots = [this.slots.openai_1, this.slots.openai_2].filter(Boolean) as EncryptedApiKeySlot[];
-
     const geminiValidUser = geminiSlots.some((s) => s.status === 'valid');
     const openaiValidUser = openaiSlots.some((s) => s.status === 'valid');
-
     const limitVal = this.usage.dailyRequestLimit;
     const usedVal = this.usage.dailyRequestsUsed;
     const approaching = limitVal > 0 && usedVal < limitVal && usedVal / limitVal >= 0.8;
@@ -380,8 +421,8 @@ class AIProviderManager {
         lastActiveProvider: this.lastActiveProvider,
         lastConnectionError: this.lastConnectionError,
         lastTestedAt: this.lastTestedAt,
-        geminiConnected: geminiValidUser || (!this.uid && this.serverDefaultGemini && aiSettingsService.getConfig().isValidated),
-        openaiConnected: openaiValidUser || (!this.uid && this.serverDefaultOpenAI && aiSettingsService.getConfig().isValidated),
+        geminiConnected: geminiValidUser || (this.serverDefaultGemini && aiSettingsService.getConfig().isValidated),
+        openaiConnected: openaiValidUser || (this.serverDefaultOpenAI && aiSettingsService.getConfig().isValidated),
         geminiKeyCount: geminiSlots.length,
         openaiKeyCount: openaiSlots.length,
         serverDefaultGeminiConfigured: this.serverDefaultGemini,
@@ -412,12 +453,14 @@ class AIProviderManager {
     });
   }
 
-  private async requireToken(): Promise<string> {
-    const user = auth.currentUser;
-    if (!user) {
-      throw new Error('يرجى تسجيل الدخول بحساب Google أولاً لحفظ وإدارة مفاتيحك الخاصة بأمان.');
-    }
-    return user.getIdToken();
+  private hasAnyLocalKey(): boolean {
+    this.localVault = loadLocalVault();
+    return Boolean(
+      this.localVault.gemini_1?.rawKey ||
+      this.localVault.gemini_2?.rawKey ||
+      this.localVault.openai_1?.rawKey ||
+      this.localVault.openai_2?.rawKey
+    );
   }
 
   public async saveApiKey(
@@ -432,98 +475,161 @@ class AIProviderManager {
     }
 
     const uid = auth.currentUser?.uid;
-    if (!uid) {
-      return {
-        success: false,
-        message: 'سجّل الدخول بحساب Google أولاً لحفظ مفاتيحك مشفّرة ومعزولة في حسابك الشخصي.'
-      };
+    const nowIso = new Date().toISOString().slice(0, 40);
+
+    // Optional cloud-encrypted vault path when signed in on hosted web server
+    if (uid && hasBackendServer()) {
+      try {
+        const token = await auth.currentUser!.getIdToken();
+        const response = await fetch(resolveApiUrl('/api/ai-keys/save'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`
+          },
+          body: JSON.stringify({
+            slotId,
+            provider,
+            apiKey: validation.cleaned,
+            runTest
+          })
+        });
+        const contentType = response.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const data = await response.json();
+          if (response.ok && data.success) {
+            const slotDoc: EncryptedApiKeySlot = {
+              ownerId: uid,
+              slotId,
+              provider,
+              maskedKey: String(data.maskedKey || maskApiKey(validation.cleaned)).slice(0, 40),
+              encryptedPayload: String(data.encryptedPayload || '').slice(0, 2048),
+              status: (['untested', 'valid', 'invalid', 'quota_limited'].includes(data.status)
+                ? data.status
+                : 'untested') as KeySlotStatus,
+              updatedAt: nowIso
+            };
+            if (typeof data.keyFingerprint === 'string' && data.keyFingerprint) {
+              slotDoc.keyFingerprint = data.keyFingerprint.slice(0, 64);
+            }
+            if (typeof data.statusMessage === 'string' && data.statusMessage) {
+              slotDoc.statusMessage = data.statusMessage.slice(0, 240);
+            }
+            if (typeof data.lastTestedAt === 'string' && data.lastTestedAt) {
+              slotDoc.lastTestedAt = data.lastTestedAt.slice(0, 40);
+            }
+
+            // Mirror into local vault as well so offline/direct fallback also works
+            this.localVault = loadLocalVault();
+            this.localVault[slotId] = {
+              slotId,
+              provider,
+              rawKey: validation.cleaned,
+              maskedKey: slotDoc.maskedKey,
+              status: slotDoc.status,
+              statusMessage: slotDoc.statusMessage,
+              lastTestedAt: slotDoc.lastTestedAt,
+              updatedAt: nowIso
+            };
+            persistLocalVault(this.localVault);
+
+            const slotPath = `users/${uid}/aiKeys/${slotId}`;
+            try {
+              await setDoc(doc(db, 'users', uid, 'aiKeys', slotId), slotDoc);
+            } catch (err) {
+              handleFirestoreError(err, OperationType.WRITE, slotPath);
+            }
+            return {
+              success: slotDoc.status !== 'invalid',
+              message:
+                slotDoc.statusMessage ||
+                `تم حفظ المفتاح المشفّر واختباره بنجاح (${slotDoc.maskedKey}).`,
+              slot: slotDoc
+            };
+          }
+        }
+      } catch {
+        // Fallback transparently to local device vault + direct provider API test
+      }
     }
 
-    try {
-      const token = await this.requireToken();
-      const response = await fetch(resolveApiUrl('/api/ai-keys/save'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`
-        },
-        body: JSON.stringify({
-          slotId,
-          provider,
-          apiKey: validation.cleaned,
-          runTest
-        })
-      });
+    // Standalone / Android APK / Guest-friendly direct vault (No Google Sign-In required)
+    let status: KeySlotStatus = 'untested';
+    let statusMessage = 'تم حفظ المفتاح محلياً على جهازك.';
+    let lastTestedAt: string | undefined;
 
-      const data = await response.json();
-      if (!response.ok || !data.success) {
+    if (runTest) {
+      const targetModel =
+        provider === 'openai'
+          ? aiSettingsService.getModel().startsWith('gpt-')
+            ? aiSettingsService.getModel()
+            : 'gpt-4o-mini'
+          : aiSettingsService.getModel().startsWith('gemini-')
+            ? aiSettingsService.getModel()
+            : 'gemini-2.5-flash';
+      const testRes = await testKeyLiveDirect({
+        provider,
+        apiKey: validation.cleaned,
+        model: targetModel
+      });
+      status = testRes.status;
+      statusMessage = testRes.message;
+      lastTestedAt = nowIso;
+
+      if (status === 'invalid' && /401|403|غير صالح|مرفوض/.test(statusMessage)) {
+        this.lastConnectionError = statusMessage.slice(0, 240);
+        this.lastTestedAt = nowIso;
+        this.persistGuestDiag();
+        this.notify();
         return {
           success: false,
-          message: data.error || 'تعذر تشفير وحفظ المفتاح على الخادم.'
+          message: statusMessage
         };
       }
-
-      const nowIso = new Date().toISOString().slice(0, 40);
-      const slotDoc: EncryptedApiKeySlot = {
-        ownerId: uid,
-        slotId,
-        provider,
-        maskedKey: String(data.maskedKey || '').slice(0, 40),
-        encryptedPayload: String(data.encryptedPayload || '').slice(0, 2048),
-        status: (['untested', 'valid', 'invalid', 'quota_limited'].includes(data.status)
-          ? data.status
-          : 'untested') as KeySlotStatus,
-        updatedAt: nowIso
-      };
-      if (typeof data.keyFingerprint === 'string' && data.keyFingerprint) {
-        slotDoc.keyFingerprint = data.keyFingerprint.slice(0, 64);
-      }
-      if (typeof data.statusMessage === 'string' && data.statusMessage) {
-        slotDoc.statusMessage = data.statusMessage.slice(0, 240);
-      }
-      if (typeof data.lastTestedAt === 'string' && data.lastTestedAt) {
-        slotDoc.lastTestedAt = data.lastTestedAt.slice(0, 40);
-      }
-
-      const slotPath = `users/${uid}/aiKeys/${slotId}`;
-      try {
-        await setDoc(doc(db, 'users', uid, 'aiKeys', slotId), slotDoc);
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, slotPath);
-      }
-
-      const profilePath = `users/${uid}`;
-      const profileUpdate: Record<string, any> = {
-        updatedAt: nowIso
-      };
-      if (slotDoc.lastTestedAt) profileUpdate.lastTestedAt = slotDoc.lastTestedAt;
-      if (slotDoc.status === 'valid') {
-        profileUpdate.lastActiveProvider = `${provider} (${slotId})`;
-        profileUpdate.lastConnectionError = '';
-      } else if (slotDoc.status === 'invalid' || slotDoc.status === 'quota_limited') {
-        profileUpdate.lastConnectionError = (slotDoc.statusMessage || '').slice(0, 240);
-      }
-      try {
-        await updateDoc(doc(db, 'users', uid), profileUpdate);
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, profilePath);
-      }
-
-      return {
-        success: slotDoc.status !== 'invalid',
-        message:
-          slotDoc.statusMessage ||
-          (slotDoc.status === 'valid'
-            ? `تم حفظ المفتاح المشفّر واختباره بنجاح (${slotDoc.maskedKey}).`
-            : `تم تشفير وحفظ المفتاح (${slotDoc.maskedKey}).`),
-        slot: slotDoc
-      };
-    } catch (err: any) {
-      return {
-        success: false,
-        message: err?.message || 'حدث خطأ أثناء حفظ المفتاح.'
-      };
     }
+
+    const maskedKey = maskApiKey(validation.cleaned);
+    const localSlot: LocalVaultKeySlot = {
+      slotId,
+      provider,
+      rawKey: validation.cleaned,
+      maskedKey,
+      status,
+      statusMessage: statusMessage.slice(0, 240),
+      lastTestedAt,
+      updatedAt: nowIso
+    };
+
+    this.localVault = loadLocalVault();
+    this.localVault[slotId] = localSlot;
+    persistLocalVault(this.localVault);
+
+    const encSlot = localSlotToEncryptedSlot(localSlot);
+    this.slots = { ...this.slots, [slotId]: encSlot };
+
+    if (status === 'valid') {
+      this.lastActiveProvider = `${provider} (${slotId})`;
+      this.lastConnectionError = '';
+      if (provider === 'openai' && !aiSettingsService.getModel().startsWith('gpt-')) {
+        aiSettingsService.setModel('gpt-4o-mini');
+      } else if (provider === 'gemini' && aiSettingsService.getModel().startsWith('gpt-')) {
+        aiSettingsService.setModel('gemini-2.5-flash');
+      } else {
+        aiSettingsService.setPreferOffline(false);
+      }
+    } else {
+      this.lastConnectionError = statusMessage.slice(0, 240);
+    }
+    this.lastTestedAt = nowIso;
+    this.persistGuestDiag();
+    this.syncVaultAvailabilityToAISettings();
+    this.notify();
+
+    return {
+      success: true,
+      message: statusMessage,
+      slot: encSlot
+    };
   }
 
   public async testApiKey(
@@ -531,9 +637,11 @@ class AIProviderManager {
     candidateRawKey?: string
   ): Promise<{ success: boolean; status: KeySlotStatus; message: string }> {
     const provider = getSlotProvider(slotId);
+    this.localVault = loadLocalVault();
+    const existingLocal = this.localVault[slotId];
     const existingSlot = this.slots[slotId];
-    const uid = auth.currentUser?.uid;
 
+    let rawToTest = '';
     if (candidateRawKey !== undefined && candidateRawKey.trim().length > 0) {
       const check = validateApiKeyFormat(provider, candidateRawKey);
       if (!check.valid) {
@@ -543,6 +651,9 @@ class AIProviderManager {
           message: check.error || 'صيغة المفتاح غير صالحة.'
         };
       }
+      rawToTest = check.cleaned;
+    } else if (existingLocal?.rawKey) {
+      rawToTest = existingLocal.rawKey;
     } else if (!existingSlot) {
       return {
         success: false,
@@ -551,97 +662,115 @@ class AIProviderManager {
       };
     }
 
-    if (!uid) {
-      return {
-        success: false,
-        status: 'untested',
-        message: 'يرجى تسجيل الدخول بحساب Google لاختبار المفاتيح الشخصية بأمان.'
-      };
-    }
+    const uid = auth.currentUser?.uid;
+    const nowIso = new Date().toISOString().slice(0, 40);
 
-    try {
-      const token = await this.requireToken();
-      const response = await fetch(resolveApiUrl('/api/ai-keys/test'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`
-        },
-        body: JSON.stringify({
-          slotId,
-          provider,
-          apiKey: candidateRawKey?.trim() || undefined,
-          encryptedPayload: !candidateRawKey?.trim() ? existingSlot?.encryptedPayload : undefined
-        })
-      });
-
-      const data = await response.json();
-      const status: KeySlotStatus = ['valid', 'invalid', 'quota_limited', 'untested'].includes(data.status)
-        ? data.status
-        : data.valid
-          ? 'valid'
-          : 'invalid';
-      const nowIso = new Date().toISOString().slice(0, 40);
-      const message = String(data.message || data.error || 'انتهى الفحص.');
-
-      if (existingSlot && !candidateRawKey?.trim()) {
-        const slotPath = `users/${uid}/aiKeys/${slotId}`;
-        try {
-          await updateDoc(doc(db, 'users', uid, 'aiKeys', slotId), {
-            status,
-            statusMessage: message.slice(0, 240),
-            lastTestedAt: nowIso,
-            updatedAt: nowIso
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, slotPath);
-        }
-      }
-
-      const profilePath = `users/${uid}`;
+    // If no local raw key (web Firestore-encrypted key only), test via backend
+    if (!rawToTest && uid && hasBackendServer() && existingSlot?.encryptedPayload) {
       try {
-        await updateDoc(doc(db, 'users', uid), {
-          lastTestedAt: nowIso,
-          lastActiveProvider: status === 'valid' ? `${provider} (${slotId})` : this.lastActiveProvider || '',
-          lastConnectionError: status === 'valid' ? '' : message.slice(0, 240),
-          updatedAt: nowIso
+        const token = await auth.currentUser!.getIdToken();
+        const response = await fetch(resolveApiUrl('/api/ai-keys/test'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`
+          },
+          body: JSON.stringify({
+            slotId,
+            provider,
+            encryptedPayload: existingSlot.encryptedPayload
+          })
         });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, profilePath);
+        const data = await response.json();
+        const status: KeySlotStatus = ['valid', 'invalid', 'quota_limited', 'untested'].includes(data.status)
+          ? data.status
+          : data.valid
+            ? 'valid'
+            : 'invalid';
+        const message = String(data.message || data.error || 'انتهى الفحص.');
+        return { success: Boolean(data.valid), status, message };
+      } catch (err: any) {
+        return {
+          success: false,
+          status: 'invalid',
+          message: err?.message || 'تعذر إجراء اختبار الاتصال بالخادم.'
+        };
       }
-
-      return {
-        success: Boolean(data.valid),
-        status,
-        message
-      };
-    } catch (err: any) {
-      return {
-        success: false,
-        status: 'invalid',
-        message: err?.message || 'تعذر إجراء اختبار الاتصال بالخادم.'
-      };
     }
+
+    const targetModel =
+      provider === 'openai'
+        ? aiSettingsService.getModel().startsWith('gpt-')
+          ? aiSettingsService.getModel()
+          : 'gpt-4o-mini'
+        : aiSettingsService.getModel().startsWith('gemini-')
+          ? aiSettingsService.getModel()
+          : 'gemini-2.5-flash';
+
+    const live = await testKeyLiveDirect({
+      provider,
+      apiKey: rawToTest,
+      model: targetModel
+    });
+
+    if (existingLocal && !candidateRawKey?.trim()) {
+      this.localVault[slotId] = {
+        ...existingLocal,
+        status: live.status,
+        statusMessage: live.message.slice(0, 240),
+        lastTestedAt: nowIso,
+        updatedAt: nowIso
+      };
+      persistLocalVault(this.localVault);
+      this.slots = {
+        ...this.slots,
+        [slotId]: localSlotToEncryptedSlot(this.localVault[slotId]!)
+      };
+      this.syncVaultAvailabilityToAISettings();
+    }
+
+    this.lastTestedAt = nowIso;
+    if (live.valid) {
+      this.lastActiveProvider = `${provider} (${slotId})`;
+      this.lastConnectionError = '';
+    } else {
+      this.lastConnectionError = live.message.slice(0, 240);
+    }
+    this.persistGuestDiag();
+    this.notify();
+
+    return {
+      success: live.valid,
+      status: live.status,
+      message: live.message
+    };
   }
 
   public async deleteApiKey(slotId: KeySlotId): Promise<{ success: boolean; message: string }> {
+    this.localVault = loadLocalVault();
+    if (this.localVault[slotId]) {
+      this.localVault[slotId] = null;
+      persistLocalVault(this.localVault);
+    }
+    this.slots = { ...this.slots, [slotId]: null };
+    this.syncVaultAvailabilityToAISettings();
+    this.notify();
+
     const uid = auth.currentUser?.uid;
-    if (!uid) {
-      return { success: false, message: 'غير مسجل الدخول.' };
+    if (uid) {
+      const slotPath = `users/${uid}/aiKeys/${slotId}`;
+      try {
+        await deleteDoc(doc(db, 'users', uid, 'aiKeys', slotId));
+      } catch (err) {
+        console.warn('Firestore delete notice:', err, slotPath);
+      }
     }
-    const slotPath = `users/${uid}/aiKeys/${slotId}`;
-    try {
-      await deleteDoc(doc(db, 'users', uid, 'aiKeys', slotId));
-      return { success: true, message: 'تم حذف المفتاح من حسابك نهائياً.' };
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, slotPath);
-    }
+    return { success: true, message: 'تم حذف المفتاح نهائياً.' };
   }
 
   public async updateRoutingSettings(partial: Partial<ProviderRoutingSettings>): Promise<void> {
     const next: ProviderRoutingSettings = { ...this.routing, ...partial };
     this.routing = next;
-
     if (typeof localStorage !== 'undefined') {
       try {
         localStorage.setItem(GUEST_ROUTING_KEY, JSON.stringify(next));
@@ -649,13 +778,11 @@ class AIProviderManager {
         // ignore
       }
     }
-
     this.syncActiveModelWithAISettings();
     this.notify();
 
     const uid = auth.currentUser?.uid;
     if (uid) {
-      const path = `users/${uid}`;
       try {
         await updateDoc(doc(db, 'users', uid), {
           primaryProvider: next.primaryProvider,
@@ -666,8 +793,8 @@ class AIProviderManager {
           openaiKeyPriority: next.openaiKeyPriority,
           updatedAt: new Date().toISOString().slice(0, 40)
         });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
+      } catch {
+        // ignore Firestore sync error
       }
     }
   }
@@ -680,14 +807,13 @@ class AIProviderManager {
 
     const uid = auth.currentUser?.uid;
     if (uid) {
-      const path = `users/${uid}`;
       try {
         await updateDoc(doc(db, 'users', uid), {
           dailyRequestLimit: cleanLimit,
           updatedAt: new Date().toISOString().slice(0, 40)
         });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
+      } catch {
+        // ignore
       }
     }
   }
@@ -709,7 +835,6 @@ class AIProviderManager {
 
     const uid = auth.currentUser?.uid;
     if (uid) {
-      const path = `users/${uid}`;
       try {
         await updateDoc(doc(db, 'users', uid), {
           dailyRequestsUsed: 0,
@@ -721,8 +846,8 @@ class AIProviderManager {
           estimatedCostUsd: 0,
           updatedAt: new Date().toISOString().slice(0, 40)
         });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
+      } catch {
+        // ignore
       }
     }
   }
@@ -764,7 +889,6 @@ class AIProviderManager {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json'
     };
-
     if (auth.currentUser) {
       try {
         const token = await auth.currentUser.getIdToken();
@@ -772,10 +896,9 @@ class AIProviderManager {
           headers.Authorization = `Bearer ${token}`;
         }
       } catch {
-        // ignore token fetch error and proceed cleanly
+        // ignore
       }
     }
-
     const activeModel = requestedModel || aiSettingsService.getModel();
     const userKeySlots = (Object.values(this.slots).filter(Boolean) as EncryptedApiKeySlot[]).map((s) => ({
       slotId: s.slotId,
@@ -783,9 +906,7 @@ class AIProviderManager {
       encryptedPayload: s.encryptedPayload,
       status: s.status
     }));
-
     const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-
     return {
       headers,
       model: activeModel,
@@ -800,38 +921,51 @@ class AIProviderManager {
   public async handleExecutionResponse(json: any): Promise<void> {
     if (!json || typeof json !== 'object') return;
     aiSettingsService.handleServerAiResponse(json);
-
     const nowIso = new Date().toISOString().slice(0, 40);
     const today = todayIsoDate();
     const uid = auth.currentUser?.uid;
 
-    // 1. Update slot statuses reported by ServerAIProviderManager (e.g. key 1 invalid/quota -> fell back to key 2)
-    if (uid && Array.isArray(json.slotUpdates)) {
+    if (Array.isArray(json.slotUpdates)) {
+      this.localVault = loadLocalVault();
+      let vaultChanged = false;
       for (const upd of json.slotUpdates) {
         if (
           upd &&
           ['gemini_1', 'gemini_2', 'openai_1', 'openai_2'].includes(upd.slotId) &&
           ['valid', 'invalid', 'quota_limited', 'untested'].includes(upd.status)
         ) {
-          const existing = this.slots[upd.slotId as KeySlotId];
-          if (existing) {
-            const slotPath = `users/${uid}/aiKeys/${upd.slotId}`;
+          const k = upd.slotId as KeySlotId;
+          if (this.localVault[k]) {
+            this.localVault[k] = {
+              ...this.localVault[k]!,
+              status: upd.status,
+              statusMessage: String(upd.message || '').slice(0, 240),
+              lastTestedAt: nowIso,
+              updatedAt: nowIso
+            };
+            this.slots[k] = localSlotToEncryptedSlot(this.localVault[k]!);
+            vaultChanged = true;
+          }
+          if (uid && this.slots[k] && this.slots[k]?.encryptedPayload !== 'LOCAL_DEVICE_KEY') {
             try {
-              await updateDoc(doc(db, 'users', uid, 'aiKeys', upd.slotId), {
+              await updateDoc(doc(db, 'users', uid, 'aiKeys', k), {
                 status: upd.status,
                 statusMessage: String(upd.message || '').slice(0, 240),
                 lastTestedAt: nowIso,
                 updatedAt: nowIso
               });
-            } catch (err) {
-              handleFirestoreError(err, OperationType.UPDATE, slotPath);
+            } catch {
+              // ignore
             }
           }
         }
       }
+      if (vaultChanged) {
+        persistLocalVault(this.localVault);
+        this.syncVaultAvailabilityToAISettings();
+      }
     }
 
-    // 2. Record usage estimates & diagnostics
     const usedProvider: 'gemini' | 'openai' | null =
       json.provider === 'gemini' || json.provider === 'openai' ? json.provider : null;
     const tokensAdd = Math.max(0, Math.floor(Number(json.usageEstimate?.totalTokensEstimate) || 0));
@@ -852,11 +986,12 @@ class AIProviderManager {
       this.usage = nextUsage;
       this.lastActiveProvider = `${usedProvider}${json.keySlotUsed ? ` (${json.keySlotUsed})` : ' (server)'}`;
       this.lastConnectionError = '';
+      this.lastTestedAt = nowIso;
       this.persistGuestUsage();
+      this.persistGuestDiag();
       this.notify();
 
       if (uid) {
-        const userPath = `users/${uid}`;
         try {
           await updateDoc(doc(db, 'users', uid), {
             dailyRequestsUsed: nextUsage.dailyRequestsUsed,
@@ -870,24 +1005,14 @@ class AIProviderManager {
             lastConnectionError: '',
             updatedAt: nowIso
           });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, userPath);
+        } catch {
+          // ignore
         }
       }
     } else if (!json.success && json.error) {
       this.lastConnectionError = String(json.error).slice(0, 240);
+      this.persistGuestDiag();
       this.notify();
-      if (uid) {
-        const userPath = `users/${uid}`;
-        try {
-          await updateDoc(doc(db, 'users', uid), {
-            lastConnectionError: this.lastConnectionError,
-            updatedAt: nowIso
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, userPath);
-        }
-      }
     }
   }
 
@@ -911,21 +1036,54 @@ class AIProviderManager {
       };
     }
 
-    const res = await fetch(resolveApiUrl('/api/ai/process'), {
-      method: 'POST',
-      headers: env.headers,
-      body: JSON.stringify({
-        ...body,
-        model: env.model,
-        routingConfig: env.routingConfig,
-        userKeySlots: env.userKeySlots,
-        requestId: env.requestId
-      })
-    });
+    // Direct client execution when local keys exist or no backend server is present
+    if (this.hasAnyLocalKey() || !hasBackendServer()) {
+      const directJson = await executeDirectProcess({
+        body,
+        slots: this.localVault,
+        routing: env.routingConfig,
+        requestedModel: env.model
+      });
+      await this.handleExecutionResponse(directJson).catch(() => {});
+      return { ok: true, status: 200, json: directJson };
+    }
 
-    const json = await res.json().catch(() => ({ success: false, error: 'تعذر قراءة استجابة الخادم.' }));
-    await this.handleExecutionResponse(json).catch(() => {});
-    return { ok: res.ok, status: res.status, json };
+    try {
+      const res = await fetch(resolveApiUrl('/api/ai/process'), {
+        method: 'POST',
+        headers: env.headers,
+        body: JSON.stringify({
+          ...body,
+          model: env.model,
+          routingConfig: env.routingConfig,
+          userKeySlots: env.userKeySlots,
+          requestId: env.requestId
+        })
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        const directJson = await executeDirectProcess({
+          body,
+          slots: this.localVault,
+          routing: env.routingConfig,
+          requestedModel: env.model
+        });
+        await this.handleExecutionResponse(directJson).catch(() => {});
+        return { ok: true, status: 200, json: directJson };
+      }
+      const json = await res.json().catch(() => ({ success: false, error: 'تعذر قراءة استجابة الخادم.' }));
+      await this.handleExecutionResponse(json).catch(() => {});
+      return { ok: res.ok, status: res.status, json };
+    } catch {
+      const directJson = await executeDirectProcess({
+        body,
+        slots: this.localVault,
+        routing: env.routingConfig,
+        requestedModel: env.model
+      });
+      await this.handleExecutionResponse(directJson).catch(() => {});
+      return { ok: true, status: 200, json: directJson };
+    }
   }
 
   public async executeAIChat(body: Record<string, any>): Promise<{
@@ -947,21 +1105,53 @@ class AIProviderManager {
       };
     }
 
-    const res = await fetch(resolveApiUrl('/api/ai/chat'), {
-      method: 'POST',
-      headers: env.headers,
-      body: JSON.stringify({
-        ...body,
-        model: env.model,
-        routingConfig: env.routingConfig,
-        userKeySlots: env.userKeySlots,
-        requestId: env.requestId
-      })
-    });
+    if (this.hasAnyLocalKey() || !hasBackendServer()) {
+      const directJson = await executeDirectChat({
+        body,
+        slots: this.localVault,
+        routing: env.routingConfig,
+        requestedModel: env.model
+      });
+      await this.handleExecutionResponse(directJson).catch(() => {});
+      return { ok: true, status: 200, json: directJson };
+    }
 
-    const json = await res.json().catch(() => ({ success: false, error: 'تعذر قراءة استجابة المحادثة.' }));
-    await this.handleExecutionResponse(json).catch(() => {});
-    return { ok: res.ok, status: res.status, json };
+    try {
+      const res = await fetch(resolveApiUrl('/api/ai/chat'), {
+        method: 'POST',
+        headers: env.headers,
+        body: JSON.stringify({
+          ...body,
+          model: env.model,
+          routingConfig: env.routingConfig,
+          userKeySlots: env.userKeySlots,
+          requestId: env.requestId
+        })
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        const directJson = await executeDirectChat({
+          body,
+          slots: this.localVault,
+          routing: env.routingConfig,
+          requestedModel: env.model
+        });
+        await this.handleExecutionResponse(directJson).catch(() => {});
+        return { ok: true, status: 200, json: directJson };
+      }
+      const json = await res.json().catch(() => ({ success: false, error: 'تعذر قراءة استجابة المحادثة.' }));
+      await this.handleExecutionResponse(json).catch(() => {});
+      return { ok: res.ok, status: res.status, json };
+    } catch {
+      const directJson = await executeDirectChat({
+        body,
+        slots: this.localVault,
+        routing: env.routingConfig,
+        requestedModel: env.model
+      });
+      await this.handleExecutionResponse(directJson).catch(() => {});
+      return { ok: true, status: 200, json: directJson };
+    }
   }
 }
 

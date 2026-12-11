@@ -3,12 +3,16 @@ package com.smartmedicaltranslator.app.ui
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
@@ -28,13 +32,15 @@ import org.json.JSONObject
 /**
  * Hybrid Offline-First Activity for Smart Medical Translator.
  * Loads bundled React + PDF + Tesseract assets locally from assets/www & assets/tessdata,
- * routes /api/ cloud AI endpoints to the deployed backend, and exposes DeviceCapabilityManager specs.
+ * enables full HTTPS internet access for Gemini/OpenAI/GitHub directly from the device,
+ * and persists personal API keys reliably in Android SharedPreferences.
  */
 class WebViewActivity : ComponentActivity() {
 
     companion object {
         const val LOCAL_ORIGIN_HOST = "appassets.androidplatform.net"
-        const val CLOUD_API_BASE_URL = "https://ais-pre-bsoxagyvmghkvdlaoadhu6-935023999576.europe-west2.run.app"
+        const val PREFS_VAULT_NAME = "smt_secure_vault"
+        const val PREFS_VAULT_KEY = "local_ai_vault_json"
     }
 
     private lateinit var webView: WebView
@@ -58,10 +64,50 @@ class WebViewActivity : ComponentActivity() {
 
     inner class AndroidNativeBridge {
         @JavascriptInterface
-        fun getApiBaseUrl(): String = CLOUD_API_BASE_URL
+        fun getApiBaseUrl(): String = ""
 
         @JavascriptInterface
         fun getAppVersion(): String = "2.0.0"
+
+        @JavascriptInterface
+        fun isNetworkAvailable(): Boolean {
+            return try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    ?: return true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    val net = cm.activeNetwork ?: return false
+                    val caps = cm.getNetworkCapabilities(net) ?: return false
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                } else {
+                    @Suppress("DEPRECATION")
+                    cm.activeNetworkInfo?.isConnected == true
+                }
+            } catch (_: Exception) {
+                true
+            }
+        }
+
+        @JavascriptInterface
+        fun saveLocalVault(json: String) {
+            try {
+                getSharedPreferences(PREFS_VAULT_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(PREFS_VAULT_KEY, json)
+                    .apply()
+            } catch (_: Exception) {
+                // ignore storage failure
+            }
+        }
+
+        @JavascriptInterface
+        fun loadLocalVault(): String {
+            return try {
+                getSharedPreferences(PREFS_VAULT_NAME, Context.MODE_PRIVATE)
+                    .getString(PREFS_VAULT_KEY, "") ?: ""
+            } catch (_: Exception) {
+                ""
+            }
+        }
 
         @JavascriptInterface
         fun getDeviceSpecsJson(): String {
@@ -89,11 +135,14 @@ class WebViewActivity : ComponentActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
         webView = WebView(this)
         setContentView(webView)
-
         requestRuntimePermissions()
+
+        CookieManager.getInstance().setAcceptCookie(true)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+        }
 
         val settings = webView.settings
         settings.javaScriptEnabled = true
@@ -103,6 +152,7 @@ class WebViewActivity : ComponentActivity() {
         settings.allowContentAccess = true
         settings.javaScriptCanOpenWindowsAutomatically = true
         settings.setSupportMultipleWindows(false)
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         @Suppress("DEPRECATION")
         settings.allowFileAccessFromFileURLs = true
         @Suppress("DEPRECATION")
@@ -116,28 +166,38 @@ class WebViewActivity : ComponentActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 view?.evaluateJavascript(
-                    "window.__ANDROID_API_BASE__ = '$CLOUD_API_BASE_URL';",
+                    "window.__ANDROID_APK_MODE__ = true;",
                     null
                 )
             }
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val uri = request?.url ?: return false
-                val host = uri.host ?: return false
-                if (host == LOCAL_ORIGIN_HOST || host.endsWith(".firebaseapp.com") || host.endsWith("google.com")) {
-                    // External doc/API-key links open in external browser; OAuth / app stays inside or system browser
-                    if (host == "aistudio.google.com" || host == "platform.openai.com" || host == "console.cloud.google.com") {
-                        startActivity(Intent(Intent.ACTION_VIEW, uri))
-                        return true
-                    }
+                val scheme = uri.scheme?.lowercase() ?: ""
+                val host = uri.host?.lowercase() ?: ""
+
+                if (host == LOCAL_ORIGIN_HOST) {
                     return false
                 }
-                if (uri.scheme == "http" || uri.scheme == "https") {
-                    if (!host.endsWith(".run.app")) {
+
+                if (scheme == "http" || scheme == "https") {
+                    try {
                         startActivity(Intent(Intent.ACTION_VIEW, uri))
-                        return true
+                    } catch (_: Exception) {
+                        // ignore if no browser found
                     }
+                    return true
                 }
+
+                if (scheme == "mailto" || scheme == "tel" || scheme == "tg" || scheme == "whatsapp") {
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri))
+                    } catch (_: Exception) {
+                        // ignore
+                    }
+                    return true
+                }
+
                 return false
             }
 
@@ -149,7 +209,6 @@ class WebViewActivity : ComponentActivity() {
 
                 val rawPath = uri.path ?: "/"
                 if (rawPath.startsWith("/api/")) {
-                    // Never intercept /api/* requests with static asset loader
                     return super.shouldInterceptRequest(view, request)
                 }
 
@@ -163,7 +222,6 @@ class WebViewActivity : ComponentActivity() {
                     }
                     else -> {
                         candidates.add("www$cleanPath")
-                        // SPA route fallback when extensionless path is requested
                         if (!cleanPath.contains('.')) {
                             candidates.add("www/index.html")
                         }
@@ -179,7 +237,6 @@ class WebViewActivity : ComponentActivity() {
                         // Try next candidate
                     }
                 }
-
                 return super.shouldInterceptRequest(view, request)
             }
         }
@@ -220,7 +277,7 @@ class WebViewActivity : ComponentActivity() {
         if (hasBundledWeb) {
             webView.loadUrl("https://$LOCAL_ORIGIN_HOST/index.html")
         } else {
-            webView.loadUrl(CLOUD_API_BASE_URL)
+            webView.loadUrl("about:blank")
         }
     }
 

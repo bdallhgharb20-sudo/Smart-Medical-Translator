@@ -31,6 +31,7 @@ import { AIChatScreen } from './screens/AIChatScreen';
 import { aiSettingsService } from './core/ai/AISettingsService';
 import { offlineReadinessService } from './core/pwa/OfflineReadinessService';
 import { AppConnectivityMode } from './types';
+import { checkBrowserAndNativeOnline } from './hooks/useOnlineStatus';
 import { ChevronRight, ArrowRight } from 'lucide-react';
 
 export default function App() {
@@ -39,7 +40,23 @@ export default function App() {
   const [screenPayload, setScreenPayload] = useState<any>(null);
   const [chatSourceScreen, setChatSourceScreen] = useState<string>('home');
 
-  const [connectivity, setConnectivity] = useState<AppConnectivityMode>('offline');
+  const [connectivity, setConnectivity] = useState<AppConnectivityMode>(() => {
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem('smt_connectivity_mode');
+      if (saved === 'offline' || saved === 'online') return saved;
+    }
+    return checkBrowserAndNativeOnline() ? 'online' : 'offline';
+  });
+  const handleToggleConnectivity = (nextMode: AppConnectivityMode) => {
+    setConnectivity(nextMode);
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem('smt_connectivity_mode', nextMode);
+      } catch {
+        // ignore
+      }
+    }
+  };
   const [fontSize, setFontSize] = useState<'normal' | 'medium' | 'large'>('normal');
 
   useEffect(() => {
@@ -155,7 +172,7 @@ export default function App() {
       {/* Top Navbar */}
       <Navbar
         connectivity={connectivity}
-        onToggleConnectivity={setConnectivity}
+        onToggleConnectivity={handleToggleConnectivity}
         onOpenDeviceModal={() => setDeviceModalOpen(true)}
         onOpenAndroidCodeModal={() => setAndroidCodeModalOpen(true)}
         onOpenSearchHistoryModal={() => setSearchHistoryModalOpen(true)}

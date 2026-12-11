@@ -11,7 +11,7 @@ import { medicalDictionaryService } from '../dictionary/MedicalDictionaryService
 import { translationLayoutEngine, LayoutWordInput } from '../layout/TranslationLayoutEngine';
 import { aiSettingsService } from '../ai/AISettingsService';
 import { aiProviderManager } from '../ai/AIProviderManager';
-import { resolveApiUrl } from '../api/apiUrl';
+import { hasBackendServer, resolveApiUrl } from '../api/apiUrl';
 import { fixMedicalTokenTypo, isPlausibleEnglishOrMedicalToken } from '../translation/textCleaner';
 import { OFFLINE_ACADEMIC_MEDICAL_GLOSSARY } from '../dictionary/offlineMedicalLexicon';
 import { OFFLINE_EXPANDED_LEXICON, decomposeMedicalTerm } from '../translation/offlineLexicon';
@@ -669,13 +669,54 @@ class RealOCRService {
     origHeight: number
   ): Promise<{ words: OCRWordResult[]; lines: OCRLineResult[]; rawText: string } | null> {
     try {
+      if (!hasBackendServer()) {
+        const visionRes = await aiProviderManager.executeAIProcess({
+          action: 'vision_ocr_translate',
+          image: imageSrc,
+          model: aiSettingsService.getModel()
+        });
+        const items = visionRes?.json?.data?.items;
+        if (visionRes?.ok && visionRes?.json?.success && Array.isArray(items) && items.length > 0) {
+          const words: OCRWordResult[] = items
+            .map((item: any, idx: number) => {
+              const box = item?.box || {};
+              const pctX = Math.max(0, Math.min(99, Number(box.x) || 5));
+              const pctY = Math.max(0, Math.min(99, Number(box.y) || 5));
+              const pctW = Math.max(1, Math.min(100, Number(box.width) || 15));
+              const pctH = Math.max(1, Math.min(100, Number(box.height) || 4));
+              return {
+                id: idx + 1,
+                text: String(item.english || '').trim(),
+                confidence: Math.round(Number(item.confidence) || 92),
+                x: pctX,
+                y: pctY,
+                width: pctW,
+                height: pctH,
+                pixelX: Math.round((pctX / 100) * origWidth),
+                pixelY: Math.round((pctY / 100) * origHeight),
+                pixelWidth: Math.round((pctW / 100) * origWidth),
+                pixelHeight: Math.round((pctH / 100) * origHeight),
+                passSource: 'Cloud Vision AI OCR'
+              };
+            })
+            .filter((w: OCRWordResult) => w.text.length > 0);
+          return {
+            words,
+            lines: [],
+            rawText: String(visionRes.json.data?.rawText || words.map((w) => w.text).join(' '))
+          };
+        }
+        return null;
+      }
+
       const res = await fetch(resolveApiUrl('/api/ocr/recognize'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ image: imageSrc, lang })
       });
 
-      if (!res.ok) return null;
+      const ct = res.headers.get('content-type') || '';
+      if (!res.ok || !ct.includes('application/json')) return null;
       const json = await res.json();
       if (!json.success) return null;
 
