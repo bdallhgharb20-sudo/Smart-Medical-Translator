@@ -70,3 +70,18 @@
 -repackageclasses ''
 -allowaccessmodification
 -printmapping proguard-mapping.txt
+
+# ------------------------------------------------------------------------------
+# 9. iText 7 PDF Library, SLF4J & Full App Keep Rules (R8 Compatibility)
+# ------------------------------------------------------------------------------
+-dontwarn org.slf4j.**
+-dontwarn com.itextpdf.**
+-dontwarn org.bouncycastle.**
+-dontwarn java.awt.**
+-dontwarn javax.imageio.**
+-dontwarn javax.xml.**
+-keep class org.slf4j.** { *; }
+-keep class com.itextpdf.** { *; }
+-keep class com.example.smartmedicaltranslator.** { *; }
+-keep class com.smartmedicaltranslator.app.** { *; }
+-keepattributes JavascriptInterface
