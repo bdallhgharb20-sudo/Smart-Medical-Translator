@@ -1,0 +1,7 @@
+<resources>
+    <color name="primary">#0284C7</color>
+    <color name="primary_dark">#0369A1</color>
+    <color name="accent">#2563EB</color>
+    <color name="medical_red">#DC2626</color>
+    <color name="medical_green">#059669</color>
+</resources>

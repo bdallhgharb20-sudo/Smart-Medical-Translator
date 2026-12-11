@@ -1,0 +1,637 @@
+export type GeminiModelId = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite' | 'gemini-3.1-flash-lite';
+export type OpenAIModelId = 'gpt-4o' | 'gpt-4o-mini' | 'gpt-4.1';
+export type AIModelId = GeminiModelId | OpenAIModelId;
+import { resolveApiUrl } from '../api/apiUrl';
+
+export type AIProviderId = 'gemini' | 'openai' | 'offline_only';
+
+export type ExplanationDepth = 'clinical_concise' | 'academic_detailed';
+export type SpecialtyFocus =
+  | 'general'
+  | 'anatomy'
+  | 'nursing'
+  | 'pharmacology'
+  | 'embryology'
+  | 'pathology'
+  | 'internal';
+
+export interface AIModelOption {
+  id: AIModelId;
+  provider: 'gemini' | 'openai';
+  labelAr: string;
+  subtitleAr: string;
+}
+
+export interface GeminiModelOption {
+  id: GeminiModelId;
+  labelAr: string;
+  subtitleAr: string;
+}
+
+export const SUPPORTED_GEMINI_MODELS: GeminiModelOption[] = [
+  {
+    id: 'gemini-4-hydrogen',
+    labelAr: 'Gemini 4 Hydrogen (القياسي)',
+    subtitleAr: 'متوازن وفائق الدقة للترجمة السريرية وشرح المحاضرات'
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    labelAr: 'Gemini 3.5 Flash Lite (السريع)',
+    subtitleAr: 'استجابة فورية وخفيفة لاختبارات المفردات والنصوص الطويلة'
+  }
+];
+
+export const SUPPORTED_OPENAI_MODELS: Array<{ id: OpenAIModelId; labelAr: string; subtitleAr: string }> = [
+  {
+    id: 'gpt-4o-mini',
+    labelAr: 'ChatGPT (GPT-4o Mini السريع)',
+    subtitleAr: 'سرعة عالية وتكلفة منخفضة للترجمة والشرح والملازم'
+  },
+  {
+    id: 'gpt-4o',
+    labelAr: 'ChatGPT (GPT-4o المتقدم)',
+    subtitleAr: 'تحليل سريري عميق وفهم دقيق للصور والمحاضرات الطبية'
+  },
+  {
+    id: 'gpt-4.1',
+    labelAr: 'ChatGPT (GPT-4.1)',
+    subtitleAr: 'دقة لغوية ومنهجية عالية للمقارنات الطبية والتشخيصية'
+  }
+];
+
+export const ALL_AI_MODELS: AIModelOption[] = [
+  ...SUPPORTED_GEMINI_MODELS.map((m) => ({ ...m, provider: 'gemini' as const })),
+  ...SUPPORTED_OPENAI_MODELS.map((m) => ({ ...m, provider: 'openai' as const }))
+];
+
+export interface ProvidersStatus {
+  gemini: { configured: boolean; models: GeminiModelId[] };
+  openai: { configured: boolean; models: OpenAIModelId[] };
+}
+
+export const ARABIC_FONT_SIZES = [14, 16, 18, 20, 22, 24, 26, 28, 30, 32] as const;
+export type ArabicFontSizeOption = (typeof ARABIC_FONT_SIZES)[number];
+
+export interface ArabicColorOption {
+  id: string;
+  labelAr: string;
+  hex: string;
+  isLight?: boolean;
+  isDark?: boolean;
+}
+
+export const ARABIC_TRANSLATION_COLORS: ArabicColorOption[] = [
+  { id: 'red', labelAr: 'الأحمر', hex: '#FF0000' },
+  { id: 'black', labelAr: 'الأسود', hex: '#111827', isDark: true },
+  { id: 'white', labelAr: 'الأبيض', hex: '#FFFFFF', isLight: true },
+  { id: 'blue', labelAr: 'الأزرق', hex: '#2563EB' },
+  { id: 'yellow', labelAr: 'الأصفر', hex: '#FACC15', isLight: true },
+  { id: 'purple', labelAr: 'البنفسجي', hex: '#9333EA' },
+  { id: 'pink', labelAr: 'الوردي', hex: '#EC4899' },
+  { id: 'green', labelAr: 'الأخضر', hex: '#16A34A' },
+  { id: 'cyan', labelAr: 'السماوي', hex: '#06B6D4', isLight: true },
+  { id: 'gray', labelAr: 'الرمادي', hex: '#6B7280' },
+  { id: 'brown', labelAr: 'البني', hex: '#92400E', isDark: true }
+];
+
+export interface ArabicContrastStyle {
+  textShadow: string;
+  backdropBg: string;
+  canvasStroke: string;
+  isLight: boolean;
+  isVeryDark: boolean;
+}
+
+export function normalizeArabicFontSize(val?: number): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return 20;
+  let nearest: number = ARABIC_FONT_SIZES[3]; // 20
+  let bestDiff = Infinity;
+  for (const s of ARABIC_FONT_SIZES) {
+    const d = Math.abs(s - num);
+    if (d < bestDiff) {
+      bestDiff = d;
+      nearest = s;
+    }
+  }
+  return nearest;
+}
+
+export function normalizeArabicColor(color?: string): string {
+  const raw = (color || '').trim().toUpperCase();
+  const match = ARABIC_TRANSLATION_COLORS.find((c) => c.hex.toUpperCase() === raw);
+  return match ? match.hex : '#FF0000';
+}
+
+export function getArabicContrastStyle(colorHex?: string, forOverlayCanvas = false): ArabicContrastStyle {
+  const hex = normalizeArabicColor(colorHex);
+  const isWhite = hex === '#FFFFFF';
+  const isYellow = hex === '#FACC15';
+  const isCyan = hex === '#06B6D4';
+  const isVeryDark = hex === '#111827' || hex === '#92400E' || hex === '#9333EA' || hex === '#2563EB';
+
+  if (isWhite || isYellow) {
+    return {
+      textShadow: '0 1px 2px rgba(15, 23, 42, 0.95), 0 0 6px rgba(15, 23, 42, 0.72)',
+      backdropBg: 'rgba(15, 23, 42, 0.78)',
+      canvasStroke: 'rgba(15, 23, 42, 0.94)',
+      isLight: true,
+      isVeryDark: false
+    };
+  }
+
+  if (isCyan) {
+    return {
+      textShadow: forOverlayCanvas
+        ? '0 0 2px rgba(15, 23, 42, 0.92), 0 1px 3px rgba(15, 23, 42, 0.75)'
+        : '0 1px 2px rgba(15, 23, 42, 0.65)',
+      backdropBg: forOverlayCanvas ? 'rgba(15, 23, 42, 0.68)' : 'rgba(15, 23, 42, 0.08)',
+      canvasStroke: 'rgba(15, 23, 42, 0.9)',
+      isLight: true,
+      isVeryDark: false
+    };
+  }
+
+  if (isVeryDark) {
+    return {
+      textShadow: forOverlayCanvas
+        ? '0 0 3px rgba(255, 255, 255, 0.96), 0 0 6px rgba(255, 255, 255, 0.9)'
+        : '0 0 1.5px rgba(255, 255, 255, 0.65)',
+      backdropBg: forOverlayCanvas ? 'rgba(255, 255, 255, 0.84)' : 'rgba(255, 255, 255, 0.08)',
+      canvasStroke: 'rgba(255, 255, 255, 0.96)',
+      isLight: false,
+      isVeryDark: true
+    };
+  }
+
+  return {
+    textShadow: forOverlayCanvas
+      ? '0 0 3px rgba(255, 255, 255, 0.96), 0 0 6px rgba(255, 255, 255, 0.92)'
+      : '0 1px 1px rgba(15, 23, 42, 0.12)',
+    backdropBg: forOverlayCanvas ? 'rgba(255, 255, 255, 0.8)' : 'transparent',
+    canvasStroke: 'rgba(255, 255, 255, 0.95)',
+    isLight: false,
+    isVeryDark: false
+  };
+}
+
+export interface TranslationPreferences {
+  explanationDepth: ExplanationDepth;
+  specialtyFocus: SpecialtyFocus;
+  showLatinRoots: boolean;
+  turboHybridMode: boolean;
+  arabicFontSize: number;
+  arabicColor: string;
+}
+
+export interface AIConfig {
+  provider: AIProviderId;
+  model: AIModelId;
+  preferOffline: boolean;
+  serverAvailable: boolean;
+  isValidated: boolean;
+  lastTestedAt?: number;
+  providersStatus: ProvidersStatus;
+}
+
+const STORAGE_KEY = 'smt_ai_config';
+const PREFS_STORAGE_KEY = 'smt_translation_prefs';
+
+const DEFAULT_PROVIDERS_STATUS: ProvidersStatus = {
+  gemini: { configured: false, models: ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] },
+  openai: { configured: false, models: ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1'] }
+};
+
+const DEFAULT_PREFS: TranslationPreferences = {
+  explanationDepth: 'academic_detailed',
+  specialtyFocus: 'general',
+  showLatinRoots: true,
+  turboHybridMode: true,
+  arabicFontSize: 20,
+  arabicColor: '#FF0000'
+};
+
+class AISettingsService {
+  private config: AIConfig = {
+    provider: 'gemini',
+    model: 'gemini-4-hydrogen',
+    preferOffline: false,
+    serverAvailable: false,
+    isValidated: false,
+    providersStatus: DEFAULT_PROVIDERS_STATUS
+  };
+
+  private prefs: TranslationPreferences = { ...DEFAULT_PREFS };
+  private cloudCooldownUntil = 0;
+  private lastQuotaMessage = '';
+  private listeners: ((config: AIConfig) => void)[] = [];
+  private prefListeners: ((prefs: TranslationPreferences) => void)[] = [];
+
+  constructor() {
+    this.load();
+    this.syncCssVariables();
+    if (typeof window !== 'undefined') {
+      this.checkServerAvailability();
+    }
+  }
+
+  public syncCssVariables() {
+    if (typeof document === 'undefined') return;
+    const root = document.documentElement;
+    const size = normalizeArabicFontSize(this.prefs.arabicFontSize);
+    const color = normalizeArabicColor(this.prefs.arabicColor);
+    const contrast = getArabicContrastStyle(color, false);
+    root.style.setProperty('--arabic-trans-size', `${size}px`);
+    root.style.setProperty('--arabic-trans-color', color);
+    root.style.setProperty('--arabic-trans-shadow', contrast.textShadow);
+    root.style.setProperty('--arabic-trans-bg', contrast.backdropBg);
+  }
+
+  private isOpenAIModel(model?: string): model is OpenAIModelId {
+    return model === 'gpt-4o' || model === 'gpt-4o-mini' || model === 'gpt-4.1';
+  }
+
+  private sanitizeModel(model?: string): AIModelId {
+    if (this.isOpenAIModel(model)) return model;
+    if (model === 'gemini-3.5-flash-lite' || model === 'gemini-3.1-flash-lite') {
+      return 'gemini-3.5-flash-lite';
+    }
+    return 'gemini-4-hydrogen';
+  }
+
+  private load() {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      localStorage.removeItem('smt_ai_api_key');
+      localStorage.removeItem('smt_ai_provider');
+
+      const stored = localStorage.getItem(STORAGE_KEY);
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        const preferOffline = Boolean(parsed.preferOffline) || parsed.provider === 'offline_only';
+        const sanitizedModel = this.sanitizeModel(parsed.model);
+        const inferredProvider: AIProviderId = preferOffline
+          ? 'offline_only'
+          : this.isOpenAIModel(sanitizedModel)
+            ? 'openai'
+            : 'gemini';
+        this.config = {
+          provider: inferredProvider,
+          model: sanitizedModel,
+          preferOffline,
+          serverAvailable: Boolean(parsed.serverAvailable),
+          isValidated: Boolean(parsed.isValidated),
+          lastTestedAt: parsed.lastTestedAt,
+          providersStatus: parsed.providersStatus || DEFAULT_PROVIDERS_STATUS
+        };
+      }
+
+      const storedPrefs = localStorage.getItem(PREFS_STORAGE_KEY);
+      if (storedPrefs) {
+        const p = JSON.parse(storedPrefs);
+        this.prefs = {
+          explanationDepth: p.explanationDepth === 'clinical_concise' ? 'clinical_concise' : 'academic_detailed',
+          specialtyFocus:
+            ['general', 'anatomy', 'nursing', 'pharmacology', 'embryology', 'pathology', 'internal'].includes(p.specialtyFocus)
+              ? p.specialtyFocus
+              : 'general',
+          showLatinRoots: p.showLatinRoots !== false,
+          turboHybridMode: p.turboHybridMode !== false,
+          arabicFontSize: normalizeArabicFontSize(p.arabicFontSize),
+          arabicColor: normalizeArabicColor(p.arabicColor)
+        };
+      }
+    } catch (e) {
+      console.warn('Failed to load AI config from storage:', e);
+    }
+  }
+
+  private persist() {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.config));
+    }
+    this.notify();
+  }
+
+  private persistPrefs() {
+    this.syncCssVariables();
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(this.prefs));
+    }
+    const current = this.getPreferences();
+    this.prefListeners.forEach((fn) => {
+      try {
+        fn(current);
+      } catch (err) {
+        console.warn('Pref listener error:', err);
+      }
+    });
+  }
+
+  public getConfig(): AIConfig {
+    return {
+      ...this.config,
+      providersStatus: {
+        gemini: { ...this.config.providersStatus.gemini },
+        openai: { ...this.config.providersStatus.openai }
+      }
+    };
+  }
+
+  public getPreferences(): TranslationPreferences {
+    return { ...this.prefs };
+  }
+
+  public setPreferences(partial: Partial<TranslationPreferences>) {
+    const next: TranslationPreferences = { ...this.prefs, ...partial };
+    if (partial.arabicFontSize !== undefined) {
+      next.arabicFontSize = normalizeArabicFontSize(partial.arabicFontSize);
+    }
+    if (partial.arabicColor !== undefined) {
+      next.arabicColor = normalizeArabicColor(partial.arabicColor);
+    }
+    this.prefs = next;
+    this.persistPrefs();
+  }
+
+  public subscribePreferences(fn: (prefs: TranslationPreferences) => void): () => void {
+    this.prefListeners.push(fn);
+    fn(this.getPreferences());
+    return () => {
+      this.prefListeners = this.prefListeners.filter((l) => l !== fn);
+    };
+  }
+
+  public getProvidersStatus(): ProvidersStatus {
+    return this.getConfig().providersStatus;
+  }
+
+  public isProviderConfigured(provider: 'gemini' | 'openai'): boolean {
+    return Boolean(this.config.providersStatus?.[provider]?.configured);
+  }
+
+  public syncUserVaultAvailability(hasGeminiUserKey: boolean, hasOpenAIUserKey: boolean, hasValidKey: boolean) {
+    const nextGemini = Boolean(this.config.providersStatus.gemini.configured || hasGeminiUserKey);
+    const nextOpenAI = Boolean(this.config.providersStatus.openai.configured || hasOpenAIUserKey);
+    const nextServerAvailable = nextGemini || nextOpenAI;
+    const nextValidated = this.config.isValidated || hasValidKey;
+
+    if (
+      this.config.providersStatus.gemini.configured === nextGemini &&
+      this.config.providersStatus.openai.configured === nextOpenAI &&
+      this.config.serverAvailable === nextServerAvailable &&
+      this.config.isValidated === nextValidated
+    ) {
+      return;
+    }
+
+    this.config = {
+      ...this.config,
+      serverAvailable: nextServerAvailable,
+      isValidated: nextValidated,
+      providersStatus: {
+        gemini: { ...this.config.providersStatus.gemini, configured: nextGemini },
+        openai: { ...this.config.providersStatus.openai, configured: nextOpenAI }
+      }
+    };
+    this.persist();
+  }
+
+  public isCloudAvailable(): boolean {
+    return this.config.serverAvailable && !this.config.preferOffline;
+  }
+
+  public isCloudTemporarilyLimited(): boolean {
+    if (Date.now() < this.cloudCooldownUntil) {
+      return true;
+    }
+    if (this.cloudCooldownUntil > 0) {
+      this.cloudCooldownUntil = 0;
+      this.lastQuotaMessage = '';
+    }
+    return false;
+  }
+
+  public getCooldownRemainingSeconds(): number {
+    if (Date.now() >= this.cloudCooldownUntil) return 0;
+    return Math.max(1, Math.ceil((this.cloudCooldownUntil - Date.now()) / 1000));
+  }
+
+  public getQuotaMessage(): string {
+    return this.lastQuotaMessage;
+  }
+
+  public markQuotaExceeded(retryAfterSeconds = 60, message?: string) {
+    const safeSec = Math.min(180, Math.max(5, Number(retryAfterSeconds) || 60));
+    this.cloudCooldownUntil = Date.now() + safeSec * 1000;
+    if (message) {
+      this.lastQuotaMessage = message;
+    }
+    this.notify();
+  }
+
+  public handleServerAiResponse(json: any) {
+    if (!json || typeof json !== 'object') return;
+    if (json.isQuotaExceeded) {
+      this.markQuotaExceeded(json.retryAfterSeconds || 60, json.message || json.error);
+    } else if (json.needsServerKey) {
+      const nextStatus: ProvidersStatus = {
+        gemini: { ...this.config.providersStatus.gemini },
+        openai: { ...this.config.providersStatus.openai }
+      };
+      if (json.provider === 'none') {
+        nextStatus.gemini.configured = false;
+        nextStatus.openai.configured = false;
+      } else if (json.provider === 'gemini') {
+        nextStatus.gemini.configured = false;
+      } else if (json.provider === 'openai') {
+        nextStatus.openai.configured = false;
+      }
+      const anyAvailable = nextStatus.gemini.configured || nextStatus.openai.configured;
+      this.config = {
+        ...this.config,
+        serverAvailable: anyAvailable,
+        isValidated: anyAvailable ? this.config.isValidated : false,
+        providersStatus: nextStatus
+      };
+      this.persist();
+    } else if (json.success && !json.isQuotaExceeded) {
+      this.cloudCooldownUntil = 0;
+      this.lastQuotaMessage = '';
+    }
+  }
+
+  public hasApiKey(): boolean {
+    return this.isCloudAvailable();
+  }
+
+  public getModel(): AIModelId {
+    return this.config.model;
+  }
+
+  public setModel(model: AIModelId) {
+    this.cloudCooldownUntil = 0;
+    const cleanModel = this.sanitizeModel(model);
+    this.config = {
+      ...this.config,
+      provider: this.isOpenAIModel(cleanModel) ? 'openai' : 'gemini',
+      model: cleanModel,
+      preferOffline: false
+    };
+    this.persist();
+  }
+
+  public setPreferOffline(preferOffline: boolean) {
+    this.config = {
+      ...this.config,
+      provider: preferOffline
+        ? 'offline_only'
+        : this.isOpenAIModel(this.config.model)
+          ? 'openai'
+          : 'gemini',
+      preferOffline
+    };
+    this.persist();
+  }
+
+  public async checkServerAvailability(): Promise<boolean> {
+    try {
+      const res = await fetch(resolveApiUrl('/api/ai/status'));
+      if (!res.ok) return false;
+      const data = await res.json();
+      const geminiConfigured = Boolean(data.providers?.gemini?.configured ?? data.serverConfigured);
+      const openaiConfigured = Boolean(data.providers?.openai?.configured);
+      const available = geminiConfigured || openaiConfigured;
+
+      if (data.isQuotaExceeded && data.retryAfterSeconds) {
+        this.markQuotaExceeded(data.retryAfterSeconds);
+      }
+
+      let nextModel = this.config.model;
+      let nextProvider: AIProviderId = this.config.preferOffline
+        ? 'offline_only'
+        : this.isOpenAIModel(nextModel)
+          ? 'openai'
+          : 'gemini';
+
+      if (!this.config.preferOffline) {
+        if (this.isOpenAIModel(nextModel) && !openaiConfigured && geminiConfigured) {
+          nextModel = 'gemini-4-hydrogen';
+          nextProvider = 'gemini';
+        } else if (!this.isOpenAIModel(nextModel) && !geminiConfigured && openaiConfigured) {
+          nextModel = 'gpt-4o-mini';
+          nextProvider = 'openai';
+        }
+      }
+
+      this.config = {
+        ...this.config,
+        provider: nextProvider,
+        model: nextModel,
+        serverAvailable: available,
+        isValidated: available ? this.config.isValidated : false,
+        providersStatus: {
+          gemini: {
+            configured: geminiConfigured,
+            models: data.providers?.gemini?.models || ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']
+          },
+          openai: {
+            configured: openaiConfigured,
+            models: data.providers?.openai?.models || ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1']
+          }
+        }
+      };
+      this.persist();
+      return available;
+    } catch {
+      return false;
+    }
+  }
+
+  public subscribe(fn: (config: AIConfig) => void): () => void {
+    this.listeners.push(fn);
+    fn(this.getConfig());
+    return () => {
+      this.listeners = this.listeners.filter((l) => l !== fn);
+    };
+  }
+
+  private notify() {
+    const current = this.getConfig();
+    this.listeners.forEach((fn) => {
+      try {
+        fn(current);
+      } catch (err) {
+        console.warn('Listener error in AISettingsService:', err);
+      }
+    });
+  }
+
+  public async testServerConnection(model?: AIModelId): Promise<{ success: boolean; message: string }> {
+    const targetModel = this.sanitizeModel(model || this.config.model);
+    const targetProvider: 'gemini' | 'openai' = this.isOpenAIModel(targetModel) ? 'openai' : 'gemini';
+
+    try {
+      const response = await fetch(resolveApiUrl('/api/ai/test-key'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: targetModel })
+      });
+
+      const data = await response.json();
+      this.handleServerAiResponse(data);
+
+      if (response.ok && data.success) {
+        const nextStatus: ProvidersStatus = {
+          gemini: { ...this.config.providersStatus.gemini },
+          openai: { ...this.config.providersStatus.openai }
+        };
+        nextStatus[targetProvider].configured = true;
+
+        this.config = {
+          ...this.config,
+          provider: targetProvider,
+          model: targetModel,
+          preferOffline: false,
+          serverAvailable: true,
+          isValidated: true,
+          lastTestedAt: Date.now(),
+          providersStatus: nextStatus
+        };
+        this.persist();
+        return {
+          success: true,
+          message: data.message || `تم التحقق من اتصال (${targetModel}) بنجاح.`
+        };
+      }
+
+      const nextStatus: ProvidersStatus = {
+        gemini: { ...this.config.providersStatus.gemini },
+        openai: { ...this.config.providersStatus.openai }
+      };
+      if (data.needsServerKey) {
+        nextStatus[targetProvider].configured = false;
+      }
+
+      this.config = {
+        ...this.config,
+        model: targetModel,
+        isValidated: false,
+        providersStatus: nextStatus
+      };
+      this.persist();
+
+      return {
+        success: false,
+        message: data.error || 'تعذر التحقق من اتصال الذكاء الاصطناعي عبر الخادم الوسيط.'
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        message: `فشل الاتصال بالخادم الوسيط: ${err.message || 'خطأ في الشبكة'}`
+      };
+    }
+  }
+}
+
+export const aiSettingsService = new AISettingsService();

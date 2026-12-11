@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="50%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-opacity="0.3"/>
+    </filter>
+  </defs>
+
+  <!-- Background rounded squircle -->
+  <rect width="512" height="512" rx="110" fill="url(#grad)"/>
+
+  <!-- Glowing emblem circle -->
+  <circle cx="256" cy="256" r="180" fill="#ffffff" fill-opacity="0.1" filter="url(#shadow)"/>
+
+  <!-- Medical Cross behind -->
+  <rect x="232" y="140" width="48" height="232" rx="16" fill="#38bdf8"/>
+  <rect x="140" y="232" width="232" height="48" rx="16" fill="#38bdf8"/>
+
+  <!-- Stethoscope icon path -->
+  <path d="M190 150 v70 a66 66 0 0 0 132 0 v-70" fill="none" stroke="#ffffff" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="190" cy="140" r="16" fill="#ffffff"/>
+  <circle cx="322" cy="140" r="16" fill="#ffffff"/>
+
+  <!-- Tube down to chestpiece -->
+  <path d="M256 286 v50 a40 40 0 0 0 40 40 h20 a40 40 0 0 0 40 -40 v-20" fill="none" stroke="#ffffff" stroke-width="22" stroke-linecap="round"/>
+  <circle cx="356" cy="316" r="28" fill="#38bdf8" stroke="#ffffff" stroke-width="12"/>
+
+  <!-- Star of Life / Knowledge Dots -->
+  <circle cx="160" cy="360" r="12" fill="#38bdf8"/>
+  <circle cx="210" cy="400" r="10" fill="#38bdf8"/>
+</svg>

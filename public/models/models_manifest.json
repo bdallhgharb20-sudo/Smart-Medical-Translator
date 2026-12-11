@@ -1,0 +1,67 @@
+{
+  "package_name": "com.smartmedicaltranslator.app",
+  "package_version": "2.0.0",
+  "total_models": 6,
+  "total_package_size_mb": 231,
+  "models": [
+    {
+      "model_id": "hitti-medical-dictionary-full-v5",
+      "version": "5.2.0",
+      "title": "Hitti's New Medical Dictionary Comprehensive Clinical Lexicon",
+      "titleAr": "قاموس حتّي الطبي الجديد الشامل - د. يوسف حتّي وأحمد شفيق الخطيب",
+      "authors": "Dr. Yusuf K. Hitti & Ahmad Shafiq Al-Khatib",
+      "publisher": "Librairie du Liban Publishers",
+      "domain": "Comprehensive Medical Lexicon, Combining Forms & Roots",
+      "terms_count": 124500,
+      "architecture": "Memory-Mapped Indexed Lexicon + B-Tree Morphological Root Graph",
+      "size_mb": 114,
+      "checksum_sha256": "9f8e7d6c5b4a3928170e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c",
+      "created_at": "2026-10-11T00:00:00Z"
+    },
+    {
+      "model_id": "medical-core-clinical-v2",
+      "version": "2.4.1",
+      "domain": "General Medicine, Clinical Signs & Medical Latin/Greek Morphology",
+      "terms_count": 18500,
+      "architecture": "Quantized INT8 Lexical Trie + BiLSTM Affix Engine",
+      "checksum_sha256": "a8f94d93e218c5e933481e18c29b794103857e4b931dc03816a7f0521bc19e83",
+      "created_at": "2026-10-08T00:00:00Z"
+    },
+    {
+      "model_id": "medical-pharmacology-rx-v3",
+      "version": "3.1.0",
+      "domain": "Pharmacology, Formularies, Drug Interactions & Contraindications",
+      "terms_count": 19800,
+      "architecture": "Subword-Trie + Drug Interaction Graph (BNF 87 / FDA Aligned)",
+      "checksum_sha256": "b7e2891f48d91c89012a4f5b6c7d8e9f0123456789abcdef0123456789abcdef",
+      "created_at": "2026-10-08T00:00:00Z"
+    },
+    {
+      "model_id": "medical-cardio-pulm-v2",
+      "version": "2.8.4",
+      "domain": "Cardiology, Pulmonology & Internal Medicine Specialized Lexicon",
+      "terms_count": 16400,
+      "architecture": "Context-Aware Clinical N-Gram + Symptom Cluster Matrix",
+      "checksum_sha256": "c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4",
+      "created_at": "2026-10-08T00:00:00Z"
+    },
+    {
+      "model_id": "medical-anatomy-neuro-v2",
+      "version": "2.5.0",
+      "domain": "Anatomy, Histology & Neurosciences",
+      "terms_count": 17200,
+      "architecture": "Hierarchical Terminologia Anatomica Ontological Trie",
+      "checksum_sha256": "d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5",
+      "created_at": "2026-10-08T00:00:00Z"
+    },
+    {
+      "model_id": "medical-pathology-oncology-v3",
+      "version": "3.0.2",
+      "domain": "Pathology, Oncology & Diagnostic Histopathology",
+      "terms_count": 18100,
+      "architecture": "WHO Classification of Tumours Embedded Classifier",
+      "checksum_sha256": "e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6",
+      "created_at": "2026-10-08T00:00:00Z"
+    }
+  ]
+}

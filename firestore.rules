@@ -1,0 +1,187 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Default Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSlotId(slotId) {
+      return slotId in ['gemini_1', 'gemini_2', 'openai_1', 'openai_2'];
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'primaryProvider', 'autoFallbackEnabled', 'keyFallbackEnabled', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'primaryProvider',
+          'manualProvider',
+          'autoFallbackEnabled',
+          'keyFallbackEnabled',
+          'geminiKeyPriority',
+          'openaiKeyPriority',
+          'dailyRequestLimit',
+          'dailyRequestsUsed',
+          'dailyUsageDate',
+          'totalRequests',
+          'geminiRequests',
+          'openaiRequests',
+          'estimatedTokens',
+          'estimatedCostUsd',
+          'lastActiveProvider',
+          'lastConnectionError',
+          'lastTestedAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.primaryProvider in ['gemini', 'openai', 'manual']
+        && (!('manualProvider' in data) || data.manualProvider in ['gemini', 'openai'])
+        && data.autoFallbackEnabled is bool
+        && data.keyFallbackEnabled is bool
+        && (!('geminiKeyPriority' in data) || data.geminiKeyPriority in ['key_1_first', 'key_2_first'])
+        && (!('openaiKeyPriority' in data) || data.openaiKeyPriority in ['key_1_first', 'key_2_first'])
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 180))
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && (!('dailyRequestLimit' in data) || (data.dailyRequestLimit is int && data.dailyRequestLimit >= 0 && data.dailyRequestLimit <= 1000000))
+        && (!('dailyRequestsUsed' in data) || (data.dailyRequestsUsed is int && data.dailyRequestsUsed >= 0 && data.dailyRequestsUsed <= 1000000))
+        && (!('dailyUsageDate' in data) || (data.dailyUsageDate is string && data.dailyUsageDate.size() <= 20))
+        && (!('totalRequests' in data) || (data.totalRequests is int && data.totalRequests >= 0))
+        && (!('geminiRequests' in data) || (data.geminiRequests is int && data.geminiRequests >= 0))
+        && (!('openaiRequests' in data) || (data.openaiRequests is int && data.openaiRequests >= 0))
+        && (!('estimatedTokens' in data) || (data.estimatedTokens is int && data.estimatedTokens >= 0))
+        && (!('estimatedCostUsd' in data) || (data.estimatedCostUsd is number && data.estimatedCostUsd >= 0))
+        && (!('lastActiveProvider' in data) || (data.lastActiveProvider is string && data.lastActiveProvider.size() <= 40))
+        && (!('lastConnectionError' in data) || (data.lastConnectionError is string && data.lastConnectionError.size() <= 240))
+        && (!('lastTestedAt' in data) || (data.lastTestedAt is string && data.lastTestedAt.size() <= 40))
+        && data.updatedAt is string
+        && data.updatedAt.size() <= 40;
+    }
+
+    function isValidEncryptedApiKeySlot(data, userId, slotId) {
+      return data.keys().hasAll(['ownerId', 'slotId', 'provider', 'maskedKey', 'encryptedPayload', 'status', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId',
+          'slotId',
+          'provider',
+          'maskedKey',
+          'encryptedPayload',
+          'keyFingerprint',
+          'status',
+          'statusMessage',
+          'lastTestedAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.slotId == slotId
+        && isValidSlotId(data.slotId)
+        && (
+          (slotId.matches('^gemini_.*') && data.provider == 'gemini') ||
+          (slotId.matches('^openai_.*') && data.provider == 'openai')
+        )
+        && data.maskedKey is string && data.maskedKey.size() >= 4 && data.maskedKey.size() <= 40
+        && data.encryptedPayload is string && data.encryptedPayload.size() >= 16 && data.encryptedPayload.size() <= 2048
+        && (!('keyFingerprint' in data) || (data.keyFingerprint is string && data.keyFingerprint.size() <= 64))
+        && data.status in ['untested', 'valid', 'invalid', 'quota_limited']
+        && (!('statusMessage' in data) || (data.statusMessage is string && data.statusMessage.size() <= 240))
+        && (!('lastTestedAt' in data) || (data.lastTestedAt is string && data.lastTestedAt.size() <= 40))
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    // Boot-time connectivity verification document (contains no user data)
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Isolated per-user profile, AI routing settings, and usage counters
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId);
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'email',
+          'photoURL',
+          'primaryProvider',
+          'manualProvider',
+          'autoFallbackEnabled',
+          'keyFallbackEnabled',
+          'geminiKeyPriority',
+          'openaiKeyPriority',
+          'dailyRequestLimit',
+          'dailyRequestsUsed',
+          'dailyUsageDate',
+          'totalRequests',
+          'geminiRequests',
+          'openaiRequests',
+          'estimatedTokens',
+          'estimatedCostUsd',
+          'lastActiveProvider',
+          'lastConnectionError',
+          'lastTestedAt',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      // Strictly isolated AES-256-GCM encrypted API key slots per user
+      match /aiKeys/{slotId} {
+        allow get: if isValidId(userId) && isValidSlotId(slotId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId);
+        allow create: if isValidId(userId)
+          && isValidSlotId(slotId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidEncryptedApiKeySlot(incoming(), userId, slotId);
+        allow update: if isValidId(userId)
+          && isValidSlotId(slotId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidEncryptedApiKeySlot(incoming(), userId, slotId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().slotId == existing().slotId
+          && incoming().provider == existing().provider;
+        allow delete: if isValidId(userId) && isValidSlotId(slotId) && isOwner(userId);
+      }
+    }
+  }
+}

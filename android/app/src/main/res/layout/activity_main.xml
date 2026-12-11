@@ -1,0 +1,144 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fillViewport="true"
+    android:background="#F8FAFC">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp"
+        android:gravity="top|center_horizontal">
+
+        <!-- العنوان الرئيسي -->
+        <TextView
+            android:id="@+id/tvAppTitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="المترجم الطبي الذكي"
+            android:textSize="22sp"
+            android:textStyle="bold"
+            android:textColor="#0F172A"
+            android:layout_marginBottom="4dp" />
+
+        <TextView
+            android:id="@+id/tvAppSubtitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="ترجمة الملازم سطر بسطر، وتصوير الكلمات، وقاموس طبي شامل أوفلاين"
+            android:textSize="13sp"
+            android:textColor="#64748B"
+            android:layout_marginBottom="16dp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="إعداد المبرمج / عبدالله غارب"
+            android:textSize="12sp"
+            android:textStyle="italic"
+            android:textColor="#0284C7"
+            android:layout_marginBottom="20dp" />
+
+        <!-- بطاقة اختيار الوضع -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="#FFFFFF"
+            android:padding="16dp"
+            android:layout_marginBottom="16dp"
+            android:elevation="2dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="حالة اتصال الترجمة"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                android:textColor="#1E293B"
+                android:layout_marginBottom="8dp" />
+
+            <Switch
+                android:id="@+id/switchOnlineMode"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="الحالة: وضع العمل المحلي الأوفلاين (بدون إنترنت)"
+                android:textSize="13sp"
+                android:textColor="#334155"
+                android:checked="false" />
+        </LinearLayout>
+
+        <!-- زر تنزيل الحزمة الأوفلاين -->
+        <Button
+            android:id="@+id/btnDownloadModel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="تنزيل حزمة الترجمة والقاموس للعمل أوفلاين"
+            android:backgroundTint="#0284C7"
+            android:textColor="#FFFFFF"
+            android:paddingTop="12dp"
+            android:paddingBottom="12dp"
+            android:layout_marginBottom="10dp" />
+
+        <!-- زر الكاميرا -->
+        <Button
+            android:id="@+id/btnCamera"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="تصوير الملزمة بالكاميرا للترجمة السطرية (Exact Interlinear)"
+            android:backgroundTint="#4F46E5"
+            android:textColor="#FFFFFF"
+            android:paddingTop="12dp"
+            android:paddingBottom="12dp"
+            android:layout_marginBottom="10dp" />
+
+        <!-- زر المعرض -->
+        <Button
+            android:id="@+id/btnGallery"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="اختيار صورة ملزمة من المعرض"
+            android:backgroundTint="#6366F1"
+            android:textColor="#FFFFFF"
+            android:paddingTop="10dp"
+            android:paddingBottom="10dp"
+            android:layout_marginBottom="10dp" />
+
+        <!-- زر الـ PDF -->
+        <Button
+            android:id="@+id/btnTranslatePdf"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="ترجمة ملزمة PDF كلمة بكلمة (iText 7)"
+            android:backgroundTint="#059669"
+            android:textColor="#FFFFFF"
+            android:paddingTop="12dp"
+            android:paddingBottom="12dp"
+            android:layout_marginBottom="16dp" />
+
+        <!-- شريط الحالة -->
+        <TextView
+            android:id="@+id/tvStatusInfo"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="التطبيق جاهز للترجمة السطرية وقراءة الملازم الطبية بدقة وسرعة."
+            android:textSize="12sp"
+            android:textColor="#64748B"
+            android:gravity="center"
+            android:layout_marginBottom="12dp" />
+
+        <!-- معاينة الصورة المترجمة -->
+        <ImageView
+            android:id="@+id/ivPreview"
+            android:layout_width="match_parent"
+            android:layout_height="320dp"
+            android:scaleType="fitCenter"
+            android:background="#E2E8F0"
+            android:contentDescription="معاينة الترجمة السطرية"
+            android:visibility="gone"
+            android:layout_marginTop="8dp" />
+
+    </LinearLayout>
+</ScrollView>

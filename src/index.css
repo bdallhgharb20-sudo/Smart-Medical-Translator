@@ -1,0 +1,113 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --clinical-canvas: #f8fafc;
+    --clinical-surface: #ffffff;
+    --clinical-surface-muted: #f1f5f9;
+    --clinical-border: #e2e8f0;
+    --clinical-text: #0f172a;
+    --clinical-text-muted: #475569;
+    --clinical-accent: #0284c7;
+    --arabic-trans-size: 20px;
+    --arabic-trans-color: #FF0000;
+    --arabic-trans-shadow: 0 0 2px rgba(255, 255, 255, 0.92), 0 1px 2px rgba(15, 23, 42, 0.14);
+    --arabic-trans-bg: transparent;
+    --arabic-trans-font: 'Noto Sans Arabic', 'Cairo', system-ui, sans-serif;
+  }
+
+  .dark {
+    --clinical-canvas: #0f172a;
+    --clinical-surface: #1e293b;
+    --clinical-surface-muted: #0f172a;
+    --clinical-border: #334155;
+    --clinical-text: #f8fafc;
+    --clinical-text-muted: #94a3b8;
+    --clinical-accent: #38bdf8;
+    --arabic-trans-shadow: 0 1px 3px rgba(0, 0, 0, 0.72);
+  }
+
+  html.night-study-oled {
+    --clinical-canvas: #000000;
+    --clinical-surface: #09090b;
+    --clinical-surface-muted: #141416;
+    --clinical-border: #27272a;
+  }
+
+  body {
+    font-family: 'Cairo', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background-color: var(--clinical-canvas);
+    color: var(--clinical-text);
+  }
+
+  code, pre {
+    font-family: 'JetBrains Mono', monospace;
+  }
+}
+
+.arabic-translation-text {
+  font-family: var(--arabic-trans-font);
+  direction: rtl;
+  unicode-bidi: isolate;
+  font-feature-settings: "liga" 1, "calt" 1;
+  text-rendering: optimizeLegibility;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fadeIn {
+  animation: fadeIn 0.2s ease-out both;
+}
+
+/* Custom scrollbars for clean clinical UI */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}
+
+/* Clinical Night Study Mode Themes */
+html.night-study-warm {
+  filter: sepia(0.24) saturate(0.92) brightness(0.96) contrast(0.98);
+}
+
+html.night-study-oled,
+html.night-study-oled body {
+  background-color: #000000;
+}
+
+html.night-study-dim-images img,
+html.night-study-dim-images canvas {
+  filter: brightness(0.84) contrast(1.04);
+  transition: filter 0.2s ease-in-out;
+}

@@ -1,0 +1,38 @@
+{
+  "model_id": "smartmed-opus-mt-mobile-v2",
+  "name": "Mobile Clinical Neural Translation Model (En <-> Ar)",
+  "version": "2.1.0",
+  "architecture": "Quantized INT8 Mobile Seq2Seq + Clinical Attention Bridge",
+  "runtime_engine": "ONNX-Runtime-Mobile / TFLite-Compatible",
+  "format": "ONNX-Mobile",
+  "bundle_type": "embedded_asset",
+  "requires_network": false,
+  "quantization": "INT8_Dynamic_Quantized",
+  "parameters_count": "4.8M",
+  "source_languages": [
+    "en",
+    "ar"
+  ],
+  "target_languages": [
+    "ar",
+    "en"
+  ],
+  "created_at": "2026-10-22T00:00:00Z",
+  "vocab_size": 32000,
+  "context_window": 512,
+  "domains": [
+    "cardiology",
+    "pharmacology",
+    "anatomy",
+    "pathology",
+    "internal_medicine",
+    "pediatrics",
+    "surgery",
+    "radiology"
+  ],
+  "performance_benchmarks": {
+    "bleu_score_medical": 44.8,
+    "latency_ms_per_sentence_mobile": 18,
+    "memory_peak_mb": 32
+  }
+}

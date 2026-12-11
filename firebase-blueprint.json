@@ -1,0 +1,153 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile & AI Provider Preferences",
+      "description": "Authenticated user profile, AI Provider Manager settings, usage counters, and non-sensitive diagnostic status.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "primaryProvider": {
+          "type": "string",
+          "enum": ["gemini", "openai", "manual"]
+        },
+        "manualProvider": {
+          "type": "string",
+          "enum": ["gemini", "openai"]
+        },
+        "autoFallbackEnabled": {
+          "type": "boolean"
+        },
+        "keyFallbackEnabled": {
+          "type": "boolean"
+        },
+        "geminiKeyPriority": {
+          "type": "string",
+          "enum": ["key_1_first", "key_2_first"]
+        },
+        "openaiKeyPriority": {
+          "type": "string",
+          "enum": ["key_1_first", "key_2_first"]
+        },
+        "dailyRequestLimit": {
+          "type": "integer"
+        },
+        "dailyRequestsUsed": {
+          "type": "integer"
+        },
+        "dailyUsageDate": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "totalRequests": {
+          "type": "integer"
+        },
+        "geminiRequests": {
+          "type": "integer"
+        },
+        "openaiRequests": {
+          "type": "integer"
+        },
+        "estimatedTokens": {
+          "type": "integer"
+        },
+        "estimatedCostUsd": {
+          "type": "number"
+        },
+        "lastActiveProvider": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "lastConnectionError": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "lastTestedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 40
+        }
+      },
+      "required": ["uid", "primaryProvider", "autoFallbackEnabled", "keyFallbackEnabled", "updatedAt"]
+    },
+    "EncryptedApiKeySlot": {
+      "title": "Encrypted API Key Slot",
+      "description": "Server-side AES-256-GCM encrypted API key payload and masked metadata isolated strictly to its owner.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slotId": {
+          "type": "string",
+          "enum": ["gemini_1", "gemini_2", "openai_1", "openai_2"]
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["gemini", "openai"]
+        },
+        "maskedKey": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "encryptedPayload": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "keyFingerprint": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": ["untested", "valid", "invalid", "quota_limited"]
+        },
+        "statusMessage": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "lastTestedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 40
+        }
+      },
+      "required": ["ownerId", "slotId", "provider", "maskedKey", "encryptedPayload", "status", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile, AI routing settings, usage metrics, and sanitized diagnostics."
+    },
+    "/users/{userId}/aiKeys/{slotId}": {
+      "schema": { "$ref": "#/entities/EncryptedApiKeySlot" },
+      "description": "AES-256-GCM server-encrypted API key slots isolated per user."
+    }
+  }
+}

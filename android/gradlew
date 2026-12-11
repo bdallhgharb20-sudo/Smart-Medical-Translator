@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Gradle wrapper script for Smart Medical Translator
+
+if ! command -v java &> /dev/null; then
+    echo "[ERROR] Java Runtime Environment (JRE/JDK) is required to run Gradle but was not found."
+    echo "[INFO] Please open this project in Android Studio or install JDK 17+ to build APK."
+    exit 1
+fi
+
+echo "[INFO] Executing Gradle..."
+if command -v gradle &> /dev/null; then
+    gradle "$@"
+else
+    echo "[ERROR] Gradle is not installed in the environment."
+    exit 1
+fi
