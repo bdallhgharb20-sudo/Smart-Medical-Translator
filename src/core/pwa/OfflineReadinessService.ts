@@ -1,5 +1,6 @@
 import { dictionaryIndexedDB } from '../storage/DictionaryIndexedDB';
 import { offlineModelsService } from '../models/OfflineModelsService';
+import { isAndroidAppMode } from '../api/apiUrl';
 
 export interface OfflineAssetGroupStatus {
   id: 'sw' | 'pdf' | 'ocr' | 'dictionary' | 'models';
@@ -20,12 +21,10 @@ export interface OfflineReadinessSnapshot {
   lastCheckedAt: number;
 }
 
-const CORE_PDF_ASSETS = ['/pdf.worker.min.js', '/pdf.worker.min.mjs'];
+const CORE_PDF_ASSETS = ['/pdf.worker.min.mjs', '/pdf.worker.min.js'];
 const CORE_OCR_ASSETS = [
   '/tesseract/worker.min.js',
-  '/tesseract/tesseract-core-simd-lstm.wasm.js',
   '/tesseract/tesseract-core-lstm.wasm.js',
-  '/tesseract/tesseract-core.wasm.js',
   '/tessdata/eng.traineddata',
   '/tessdata/ara.traineddata',
 ];
@@ -85,17 +84,26 @@ class OfflineReadinessService {
   }
 
   private async hasCachedUrls(urls: string[]): Promise<number> {
-    if (typeof caches === 'undefined') return 0;
-    let found = 0;
-    for (const url of urls) {
-      try {
-        const match = await caches.match(url, { ignoreSearch: true });
-        if (match && match.ok) found++;
-      } catch {
-        // ignore
+    if (typeof caches !== 'undefined') {
+      let found = 0;
+      for (const url of urls) {
+        try {
+          const match = await caches.match(url, { ignoreSearch: true });
+          if (match && match.ok) {
+            found++;
+            continue;
+          }
+          if (isAndroidAppMode() && typeof fetch === 'function') {
+            const headRes = await fetch(url, { method: 'HEAD' }).catch(() => null);
+            if (headRes && headRes.ok) found++;
+          }
+        } catch {
+          // ignore
+        }
       }
+      return found;
     }
-    return found;
+    return 0;
   }
 
   private async cacheUrlsIfMissing(
@@ -133,8 +141,9 @@ class OfflineReadinessService {
     this.snapshot.isChecking = true;
     this.emit();
 
-    let swActive = false;
-    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    const androidMode = isAndroidAppMode();
+    let swActive = androidMode;
+    if (!androidMode && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
       try {
         const reg = await navigator.serviceWorker.getRegistration();
         swActive = Boolean(reg && (reg.active || reg.waiting || reg.installing));
@@ -161,9 +170,13 @@ class OfflineReadinessService {
     const groups: OfflineAssetGroupStatus[] = [
       {
         id: 'sw',
-        labelAr: 'تطبيق PWA وعامل الخدمة (Service Worker)',
+        labelAr: androidMode ? 'الحزمة المدمجة في الأندرويد (APK Assets)' : 'تطبيق PWA وعامل الخدمة (Service Worker)',
         ready: swActive,
-        detailAr: swActive ? 'نشط ومفعّل لتشغيل الواجهة دون إنترنت' : 'بانتظار اكتمال التفعيل',
+        detailAr: androidMode
+          ? 'ملفات الواجهة مدمجة بالكامل داخل التطبيق دون حاجة للإنترنت'
+          : swActive
+            ? 'نشط ومفعّل لتشغيل الواجهة دون إنترنت'
+            : 'بانتظار اكتمال التفعيل',
       },
       {
         id: 'pdf',
@@ -171,8 +184,8 @@ class OfflineReadinessService {
         ready: pdfFound >= 1,
         detailAr:
           pdfFound >= CORE_PDF_ASSETS.length
-            ? 'ملفات PDF.js مخزنة بالكامل'
-            : `${pdfFound} من ${CORE_PDF_ASSETS.length} ملف مخزن`,
+            ? 'ملفات PDF.js جاهزة ومخزنة بالكامل'
+            : `${pdfFound} من ${CORE_PDF_ASSETS.length} ملف جاهز`,
       },
       {
         id: 'ocr',
@@ -229,9 +242,9 @@ class OfflineReadinessService {
 
     this.autoWarmed = true;
     const criticalAssets = [
+      '/pdf.worker.min.mjs',
       '/pdf.worker.min.js',
       '/tesseract/worker.min.js',
-      '/tesseract/tesseract-core-simd-lstm.wasm.js',
       '/tesseract/tesseract-core-lstm.wasm.js',
       '/tessdata/eng.traineddata',
       '/tessdata/ara.traineddata',

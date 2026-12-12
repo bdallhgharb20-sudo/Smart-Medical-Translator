@@ -4,11 +4,13 @@ import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface PWAInstallButtonProps {
   compact?: boolean;
+  onLightSurface?: boolean;
   className?: string;
 }
 
 export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
   compact = false,
+  onLightSurface = false,
   className = ''
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
@@ -127,7 +129,9 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
         className={`inline-flex items-center gap-1.5 text-xs font-bold whitespace-nowrap shrink-0 ${
           compact
             ? 'min-h-[36px] px-2.5 py-1.5 rounded-xl bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 hover:bg-sky-100'
-            : 'min-h-[44px] px-3.5 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white border border-white/25'
+            : onLightSurface
+              ? 'min-h-[40px] px-3.5 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 dark:bg-sky-950/60 dark:hover:bg-sky-900 dark:text-sky-300 dark:border-sky-800'
+              : 'min-h-[44px] px-3.5 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white border border-white/25'
         } ${className}`}
       >
         <Smartphone className="w-3.5 h-3.5 shrink-0" />

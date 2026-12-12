@@ -8,20 +8,48 @@ import {
   loadImageElementAsync
 } from '../layout/PdfInterlinearBandLayout';
 
+import { isAndroidAppMode } from '../api/apiUrl';
+
+export async function downloadBlobSmart(blob: Blob, filename: string): Promise<void> {
+  if (typeof window !== 'undefined' && isAndroidAppMode()) {
+    const saveNative = (window as any).AndroidNative?.saveBase64File;
+    if (typeof saveNative === 'function' && typeof FileReader !== 'undefined') {
+      try {
+        const base64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const res = String(reader.result || '');
+            resolve(res.includes(',') ? res.split(',')[1] : res);
+          };
+          reader.onerror = () => reject(new Error('FileReader error'));
+          reader.readAsDataURL(blob);
+        });
+        saveNative(filename, blob.type || 'application/octet-stream', base64);
+        return;
+      } catch {
+        // Fallback to standard browser download below
+      }
+    }
+  }
+  if (typeof document === 'undefined') return;
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
 export class ExportManager {
   /**
    * Export text as a downloadable .txt file
    */
   public static exportTextFile(content: string, filename: string = 'medical_translation.txt') {
+    const safeName = filename.endsWith('.txt') ? filename : `${filename}.txt`;
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename.endsWith('.txt') ? filename : `${filename}.txt`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    void downloadBlobSmart(blob, safeName);
   }
 
   /**
@@ -29,6 +57,11 @@ export class ExportManager {
    */
   public static exportCanvasImage(canvas: HTMLCanvasElement, filename: string = 'annotated_medical_diagram.png', format: 'image/png' | 'image/jpeg' = 'image/png') {
     const dataUrl = canvas.toDataURL(format, 0.95);
+    if (typeof window !== 'undefined' && isAndroidAppMode() && typeof (window as any).AndroidNative?.saveBase64File === 'function') {
+      const b64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+      (window as any).AndroidNative.saveBase64File(filename, format, b64);
+      return;
+    }
     const link = document.createElement('a');
     link.href = dataUrl;
     link.download = filename;
@@ -265,7 +298,7 @@ export class ExportManager {
       canvas.height = 0;
     });
 
-    doc.save(safeFilename);
+    void downloadBlobSmart(doc.output('blob'), safeFilename);
   }
 
   /**
@@ -332,14 +365,7 @@ android.nonTransitiveRClass=true
 `);
 
     const blob = await zip.generateAsync({ type: 'blob' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = zipFilename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    await downloadBlobSmart(blob, zipFilename);
   }
 
   /**
@@ -347,15 +373,9 @@ android.nonTransitiveRClass=true
    */
   public static exportJsonFile(data: any, filename: string = 'diagnostic_report.json') {
     const jsonStr = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+    const safeName = filename.endsWith('.json') ? filename : `${filename}.json`;
     const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename.endsWith('.json') ? filename : `${filename}.json`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    void downloadBlobSmart(blob, safeName);
   }
 
   private static loadImageElement(src: string): Promise<HTMLImageElement> {
@@ -958,7 +978,7 @@ android.nonTransitiveRClass=true
       }
     }
 
-    doc.save(safeFilename);
+    await downloadBlobSmart(doc.output('blob'), safeFilename);
     return {
       success: true,
       filename: safeFilename,

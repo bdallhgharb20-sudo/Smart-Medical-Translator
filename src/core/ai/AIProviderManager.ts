@@ -15,21 +15,25 @@ import { hasBackendServer, resolveApiUrl } from '../api/apiUrl';
 import { aiSettingsService, AIModelId } from './AISettingsService';
 import {
   cleanAndValidateApiKey,
+  CustomProviderConfig,
   DirectSlotId,
   executeDirectChat,
   executeDirectProcess,
+  isLocalCustomEndpoint,
+  loadCustomProviderConfig,
   loadLocalVault,
   LocalVaultKeySlot,
   maskApiKey,
+  persistCustomProviderConfig,
   persistLocalVault,
   testKeyLiveDirect
 } from './DirectClientAI';
 
-export type KeySlotId = 'gemini_1' | 'gemini_2' | 'openai_1' | 'openai_2';
-export type AIProviderType = 'gemini' | 'openai';
+export type KeySlotId = 'gemini_1' | 'gemini_2' | 'openai_1' | 'openai_2' | 'custom_1';
+export type AIProviderType = 'gemini' | 'openai' | 'custom';
 export type KeySlotStatus = 'untested' | 'valid' | 'invalid' | 'quota_limited' | 'needs_resave';
 export type KeyPriorityOrder = 'key_1_first' | 'key_2_first';
-export type PrimaryProviderMode = 'gemini' | 'openai' | 'manual';
+export type PrimaryProviderMode = 'gemini' | 'openai' | 'custom' | 'manual';
 
 export interface EncryptedApiKeySlot {
   ownerId: string;
@@ -60,6 +64,7 @@ export interface AIUsageStats {
   totalRequests: number;
   geminiRequests: number;
   openaiRequests: number;
+  customRequests: number;
   estimatedTokens: number;
   estimatedCostUsd: number;
 }
@@ -70,8 +75,10 @@ export interface AIConnectionDiagnostics {
   lastTestedAt: string;
   geminiConnected: boolean;
   openaiConnected: boolean;
+  customConnected: boolean;
   geminiKeyCount: number;
   openaiKeyCount: number;
+  customKeyCount: number;
   serverDefaultGeminiConfigured: boolean;
   serverDefaultOpenAIConfigured: boolean;
 }
@@ -80,6 +87,7 @@ export interface AIProviderManagerSnapshot {
   isAuthenticated: boolean;
   uid: string | null;
   slots: Record<KeySlotId, EncryptedApiKeySlot | null>;
+  customConfig: CustomProviderConfig;
   routing: ProviderRoutingSettings;
   usage: AIUsageStats;
   diagnostics: AIConnectionDiagnostics;
@@ -103,10 +111,12 @@ function getDefaultRouting(): ProviderRoutingSettings {
       if (raw) {
         const parsed = JSON.parse(raw);
         return {
-          primaryProvider: ['gemini', 'openai', 'manual'].includes(parsed.primaryProvider)
+          primaryProvider: ['gemini', 'openai', 'custom', 'manual'].includes(parsed.primaryProvider)
             ? parsed.primaryProvider
             : 'gemini',
-          manualProvider: parsed.manualProvider === 'openai' ? 'openai' : 'gemini',
+          manualProvider: ['gemini', 'openai', 'custom'].includes(parsed.manualProvider)
+            ? parsed.manualProvider
+            : 'gemini',
           autoFallbackEnabled: parsed.autoFallbackEnabled !== false,
           keyFallbackEnabled: parsed.keyFallbackEnabled !== false,
           geminiKeyPriority: parsed.geminiKeyPriority === 'key_2_first' ? 'key_2_first' : 'key_1_first',
@@ -142,6 +152,7 @@ function getDefaultUsage(): AIUsageStats {
           totalRequests: Math.max(0, Math.floor(Number(parsed.totalRequests) || 0)),
           geminiRequests: Math.max(0, Math.floor(Number(parsed.geminiRequests) || 0)),
           openaiRequests: Math.max(0, Math.floor(Number(parsed.openaiRequests) || 0)),
+          customRequests: Math.max(0, Math.floor(Number(parsed.customRequests) || 0)),
           estimatedTokens: Math.max(0, Math.floor(Number(parsed.estimatedTokens) || 0)),
           estimatedCostUsd: Math.max(0, Number(parsed.estimatedCostUsd) || 0)
         };
@@ -157,20 +168,23 @@ function getDefaultUsage(): AIUsageStats {
     totalRequests: 0,
     geminiRequests: 0,
     openaiRequests: 0,
+    customRequests: 0,
     estimatedTokens: 0,
     estimatedCostUsd: 0
   };
 }
 
 export function getSlotProvider(slotId: KeySlotId): AIProviderType {
+  if (slotId === 'custom_1') return 'custom';
   return slotId.startsWith('openai_') ? 'openai' : 'gemini';
 }
 
 export function validateApiKeyFormat(
   provider: AIProviderType,
-  rawKey: string
+  rawKey: string,
+  customConfig?: CustomProviderConfig
 ): { valid: boolean; cleaned: string; error?: string } {
-  return cleanAndValidateApiKey(provider, rawKey);
+  return cleanAndValidateApiKey(provider, rawKey, customConfig || loadCustomProviderConfig());
 }
 
 function localSlotToEncryptedSlot(localSlot: LocalVaultKeySlot): EncryptedApiKeySlot {
@@ -195,14 +209,17 @@ class AIProviderManager {
     gemini_1: null,
     gemini_2: null,
     openai_1: null,
-    openai_2: null
+    openai_2: null,
+    custom_1: null
   };
   private slots: Record<KeySlotId, EncryptedApiKeySlot | null> = {
     gemini_1: null,
     gemini_2: null,
     openai_1: null,
-    openai_2: null
+    openai_2: null,
+    custom_1: null
   };
+  private customConfig: CustomProviderConfig = loadCustomProviderConfig();
   private routing: ProviderRoutingSettings = getDefaultRouting();
   private usage: AIUsageStats = getDefaultUsage();
   private lastActiveProvider = '';
@@ -215,6 +232,7 @@ class AIProviderManager {
 
   constructor() {
     if (typeof window !== 'undefined') {
+      this.customConfig = loadCustomProviderConfig();
       this.loadGuestDiag();
       this.reloadLocalVaultIntoSlots();
 
@@ -264,11 +282,11 @@ class AIProviderManager {
   private reloadLocalVaultIntoSlots() {
     this.localVault = loadLocalVault();
     const merged: Record<KeySlotId, EncryptedApiKeySlot | null> = { ...this.slots };
-    for (const k of ['gemini_1', 'gemini_2', 'openai_1', 'openai_2'] as KeySlotId[]) {
+    for (const k of ['gemini_1', 'gemini_2', 'openai_1', 'openai_2', 'custom_1'] as KeySlotId[]) {
       const localItem = this.localVault[k];
       if (localItem) {
         merged[k] = localSlotToEncryptedSlot(localItem);
-      } else if (!this.uid) {
+      } else if (!this.uid || k === 'custom_1') {
         merged[k] = null;
       }
     }
@@ -279,10 +297,18 @@ class AIProviderManager {
   private syncVaultAvailabilityToAISettings() {
     const gHas = Boolean(this.slots.gemini_1 || this.slots.gemini_2);
     const oHas = Boolean(this.slots.openai_1 || this.slots.openai_2);
-    const anyValid = [this.slots.gemini_1, this.slots.gemini_2, this.slots.openai_1, this.slots.openai_2].some(
-      (s) => s?.status === 'valid'
+    const cHas = Boolean(
+      this.slots.custom_1 &&
+      (this.localVault.custom_1?.rawKey || isLocalCustomEndpoint(this.customConfig.baseUrl))
     );
-    aiSettingsService.syncUserVaultAvailability(gHas, oHas, anyValid);
+    const anyValid = [
+      this.slots.gemini_1,
+      this.slots.gemini_2,
+      this.slots.openai_1,
+      this.slots.openai_2,
+      this.slots.custom_1
+    ].some((s) => s?.status === 'valid');
+    aiSettingsService.syncUserVaultAvailability(gHas, oHas, cHas, anyValid);
   }
 
   private bindUser(nextUid: string | null) {
@@ -336,6 +362,7 @@ class AIProviderManager {
             totalRequests: Math.max(0, Math.floor(Number(data.totalRequests) || 0)),
             geminiRequests: Math.max(0, Math.floor(Number(data.geminiRequests) || 0)),
             openaiRequests: Math.max(0, Math.floor(Number(data.openaiRequests) || 0)),
+            customRequests: this.usage.customRequests || 0,
             estimatedTokens: Math.max(0, Math.floor(Number(data.estimatedTokens) || 0)),
             estimatedCostUsd: Math.max(0, Number(data.estimatedCostUsd) || 0)
           };
@@ -363,7 +390,8 @@ class AIProviderManager {
           gemini_1: null,
           gemini_2: null,
           openai_1: null,
-          openai_2: null
+          openai_2: null,
+          custom_1: this.localVault.custom_1 ? localSlotToEncryptedSlot(this.localVault.custom_1) : null
         };
         snap.docs.forEach((docSnap) => {
           const d = docSnap.data() as EncryptedApiKeySlot;
@@ -394,9 +422,12 @@ class AIProviderManager {
         ? this.routing.manualProvider
         : this.routing.primaryProvider;
     const currentIsOpenAI = ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1'].includes(cfg.model);
-    if (targetProvider === 'openai' && !currentIsOpenAI) {
+    const currentIsCustom = cfg.model === 'custom-provider';
+    if (targetProvider === 'custom' && !currentIsCustom) {
+      aiSettingsService.setModel('custom-provider');
+    } else if (targetProvider === 'openai' && !currentIsOpenAI) {
       aiSettingsService.setModel('gpt-4o-mini');
-    } else if (targetProvider === 'gemini' && currentIsOpenAI) {
+    } else if (targetProvider === 'gemini' && (currentIsOpenAI || currentIsCustom)) {
       aiSettingsService.setModel('gemini-2.5-flash');
     }
   }
@@ -404,8 +435,10 @@ class AIProviderManager {
   public getSnapshot(): AIProviderManagerSnapshot {
     const geminiSlots = [this.slots.gemini_1, this.slots.gemini_2].filter(Boolean) as EncryptedApiKeySlot[];
     const openaiSlots = [this.slots.openai_1, this.slots.openai_2].filter(Boolean) as EncryptedApiKeySlot[];
+    const customSlots = [this.slots.custom_1].filter(Boolean) as EncryptedApiKeySlot[];
     const geminiValidUser = geminiSlots.some((s) => s.status === 'valid');
     const openaiValidUser = openaiSlots.some((s) => s.status === 'valid');
+    const customValidUser = customSlots.some((s) => s.status === 'valid');
     const limitVal = this.usage.dailyRequestLimit;
     const usedVal = this.usage.dailyRequestsUsed;
     const approaching = limitVal > 0 && usedVal < limitVal && usedVal / limitVal >= 0.8;
@@ -415,6 +448,7 @@ class AIProviderManager {
       isAuthenticated: Boolean(this.uid),
       uid: this.uid,
       slots: { ...this.slots },
+      customConfig: { ...this.customConfig },
       routing: { ...this.routing },
       usage: { ...this.usage },
       diagnostics: {
@@ -423,8 +457,10 @@ class AIProviderManager {
         lastTestedAt: this.lastTestedAt,
         geminiConnected: geminiValidUser || (this.serverDefaultGemini && aiSettingsService.getConfig().isValidated),
         openaiConnected: openaiValidUser || (this.serverDefaultOpenAI && aiSettingsService.getConfig().isValidated),
+        customConnected: customValidUser,
         geminiKeyCount: geminiSlots.length,
         openaiKeyCount: openaiSlots.length,
+        customKeyCount: customSlots.length,
         serverDefaultGeminiConfigured: this.serverDefaultGemini,
         serverDefaultOpenAIConfigured: this.serverDefaultOpenAI
       },
@@ -459,17 +495,33 @@ class AIProviderManager {
       this.localVault.gemini_1?.rawKey ||
       this.localVault.gemini_2?.rawKey ||
       this.localVault.openai_1?.rawKey ||
-      this.localVault.openai_2?.rawKey
+      this.localVault.openai_2?.rawKey ||
+      this.localVault.custom_1?.rawKey ||
+      (this.localVault.custom_1 && isLocalCustomEndpoint(this.customConfig.baseUrl))
     );
+  }
+
+  public updateCustomProviderConfig(partial: Partial<CustomProviderConfig>): CustomProviderConfig {
+    this.customConfig = persistCustomProviderConfig({
+      ...this.customConfig,
+      ...partial
+    });
+    this.syncVaultAvailabilityToAISettings();
+    this.notify();
+    return { ...this.customConfig };
   }
 
   public async saveApiKey(
     slotId: KeySlotId,
     rawKey: string,
-    runTest = true
+    runTest = true,
+    customOverride?: Partial<CustomProviderConfig>
   ): Promise<{ success: boolean; message: string; slot?: EncryptedApiKeySlot }> {
     const provider = getSlotProvider(slotId);
-    const validation = validateApiKeyFormat(provider, rawKey);
+    if (provider === 'custom' && customOverride) {
+      this.customConfig = persistCustomProviderConfig({ ...this.customConfig, ...customOverride });
+    }
+    const validation = validateApiKeyFormat(provider, rawKey, this.customConfig);
     if (!validation.valid) {
       return { success: false, message: validation.error || 'المفتاح غير صالح.' };
     }
@@ -477,8 +529,8 @@ class AIProviderManager {
     const uid = auth.currentUser?.uid;
     const nowIso = new Date().toISOString().slice(0, 40);
 
-    // Optional cloud-encrypted vault path when signed in on hosted web server
-    if (uid && hasBackendServer()) {
+    // Optional cloud-encrypted vault path when signed in on hosted web server (Gemini/OpenAI only)
+    if (provider !== 'custom' && uid && hasBackendServer()) {
       try {
         const token = await auth.currentUser!.getIdToken();
         const response = await fetch(resolveApiUrl('/api/ai-keys/save'), {
@@ -560,17 +612,20 @@ class AIProviderManager {
 
     if (runTest) {
       const targetModel =
-        provider === 'openai'
-          ? aiSettingsService.getModel().startsWith('gpt-')
-            ? aiSettingsService.getModel()
-            : 'gpt-4o-mini'
-          : aiSettingsService.getModel().startsWith('gemini-')
-            ? aiSettingsService.getModel()
-            : 'gemini-2.5-flash';
+        provider === 'custom'
+          ? 'custom-provider'
+          : provider === 'openai'
+            ? aiSettingsService.getModel().startsWith('gpt-')
+              ? aiSettingsService.getModel()
+              : 'gpt-4o-mini'
+            : aiSettingsService.getModel().startsWith('gemini-')
+              ? aiSettingsService.getModel()
+              : 'gemini-2.5-flash';
       const testRes = await testKeyLiveDirect({
         provider,
         apiKey: validation.cleaned,
-        model: targetModel
+        model: targetModel,
+        customConfig: this.customConfig
       });
       status = testRes.status;
       statusMessage = testRes.message;
@@ -610,15 +665,18 @@ class AIProviderManager {
     if (status === 'valid') {
       this.lastActiveProvider = `${provider} (${slotId})`;
       this.lastConnectionError = '';
-      if (provider === 'openai' && !aiSettingsService.getModel().startsWith('gpt-')) {
+      if (provider === 'custom') {
+        aiSettingsService.setModel('custom-provider');
+      } else if (provider === 'openai' && !aiSettingsService.getModel().startsWith('gpt-')) {
         aiSettingsService.setModel('gpt-4o-mini');
-      } else if (provider === 'gemini' && aiSettingsService.getModel().startsWith('gpt-')) {
+      } else if (provider === 'gemini' && (aiSettingsService.getModel().startsWith('gpt-') || aiSettingsService.getModel() === 'custom-provider')) {
         aiSettingsService.setModel('gemini-2.5-flash');
       } else {
         aiSettingsService.setPreferOffline(false);
       }
     } else {
-      this.lastConnectionError = statusMessage.slice(0, 240);
+      aiSettingsService.setPreferOffline(false);
+      this.lastConnectionError = status === 'untested' ? '' : statusMessage.slice(0, 240);
     }
     this.lastTestedAt = nowIso;
     this.persistGuestDiag();
@@ -634,16 +692,20 @@ class AIProviderManager {
 
   public async testApiKey(
     slotId: KeySlotId,
-    candidateRawKey?: string
+    candidateRawKey?: string,
+    customOverride?: Partial<CustomProviderConfig>
   ): Promise<{ success: boolean; status: KeySlotStatus; message: string }> {
     const provider = getSlotProvider(slotId);
+    if (provider === 'custom' && customOverride) {
+      this.customConfig = persistCustomProviderConfig({ ...this.customConfig, ...customOverride });
+    }
     this.localVault = loadLocalVault();
     const existingLocal = this.localVault[slotId];
     const existingSlot = this.slots[slotId];
 
     let rawToTest = '';
     if (candidateRawKey !== undefined && candidateRawKey.trim().length > 0) {
-      const check = validateApiKeyFormat(provider, candidateRawKey);
+      const check = validateApiKeyFormat(provider, candidateRawKey, this.customConfig);
       if (!check.valid) {
         return {
           success: false,
@@ -654,6 +716,8 @@ class AIProviderManager {
       rawToTest = check.cleaned;
     } else if (existingLocal?.rawKey) {
       rawToTest = existingLocal.rawKey;
+    } else if (provider === 'custom' && isLocalCustomEndpoint(this.customConfig.baseUrl)) {
+      rawToTest = '';
     } else if (!existingSlot) {
       return {
         success: false,
@@ -666,7 +730,7 @@ class AIProviderManager {
     const nowIso = new Date().toISOString().slice(0, 40);
 
     // If no local raw key (web Firestore-encrypted key only), test via backend
-    if (!rawToTest && uid && hasBackendServer() && existingSlot?.encryptedPayload) {
+    if (provider !== 'custom' && !rawToTest && uid && hasBackendServer() && existingSlot?.encryptedPayload) {
       try {
         const token = await auth.currentUser!.getIdToken();
         const response = await fetch(resolveApiUrl('/api/ai-keys/test'), {
@@ -692,25 +756,28 @@ class AIProviderManager {
       } catch (err: any) {
         return {
           success: false,
-          status: 'invalid',
+          status: 'untested',
           message: err?.message || 'تعذر إجراء اختبار الاتصال بالخادم.'
         };
       }
     }
 
     const targetModel =
-      provider === 'openai'
-        ? aiSettingsService.getModel().startsWith('gpt-')
-          ? aiSettingsService.getModel()
-          : 'gpt-4o-mini'
-        : aiSettingsService.getModel().startsWith('gemini-')
-          ? aiSettingsService.getModel()
-          : 'gemini-2.5-flash';
+      provider === 'custom'
+        ? 'custom-provider'
+        : provider === 'openai'
+          ? aiSettingsService.getModel().startsWith('gpt-')
+            ? aiSettingsService.getModel()
+            : 'gpt-4o-mini'
+          : aiSettingsService.getModel().startsWith('gemini-')
+            ? aiSettingsService.getModel()
+            : 'gemini-2.5-flash';
 
     const live = await testKeyLiveDirect({
       provider,
       apiKey: rawToTest,
-      model: targetModel
+      model: targetModel,
+      customConfig: this.customConfig
     });
 
     if (existingLocal && !candidateRawKey?.trim()) {
@@ -757,7 +824,7 @@ class AIProviderManager {
     this.notify();
 
     const uid = auth.currentUser?.uid;
-    if (uid) {
+    if (uid && slotId !== 'custom_1') {
       const slotPath = `users/${uid}/aiKeys/${slotId}`;
       try {
         await deleteDoc(doc(db, 'users', uid, 'aiKeys', slotId));
@@ -784,9 +851,11 @@ class AIProviderManager {
     const uid = auth.currentUser?.uid;
     if (uid) {
       try {
+        const fsPrimary = next.primaryProvider === 'custom' ? 'manual' : next.primaryProvider;
+        const fsManual = next.manualProvider === 'custom' ? 'gemini' : next.manualProvider;
         await updateDoc(doc(db, 'users', uid), {
-          primaryProvider: next.primaryProvider,
-          manualProvider: next.manualProvider,
+          primaryProvider: fsPrimary,
+          manualProvider: fsManual,
           autoFallbackEnabled: next.autoFallbackEnabled,
           keyFallbackEnabled: next.keyFallbackEnabled,
           geminiKeyPriority: next.geminiKeyPriority,
@@ -827,6 +896,7 @@ class AIProviderManager {
       totalRequests: 0,
       geminiRequests: 0,
       openaiRequests: 0,
+      customRequests: 0,
       estimatedTokens: 0,
       estimatedCostUsd: 0
     };
@@ -931,7 +1001,7 @@ class AIProviderManager {
       for (const upd of json.slotUpdates) {
         if (
           upd &&
-          ['gemini_1', 'gemini_2', 'openai_1', 'openai_2'].includes(upd.slotId) &&
+          ['gemini_1', 'gemini_2', 'openai_1', 'openai_2', 'custom_1'].includes(upd.slotId) &&
           ['valid', 'invalid', 'quota_limited', 'untested'].includes(upd.status)
         ) {
           const k = upd.slotId as KeySlotId;
@@ -946,7 +1016,7 @@ class AIProviderManager {
             this.slots[k] = localSlotToEncryptedSlot(this.localVault[k]!);
             vaultChanged = true;
           }
-          if (uid && this.slots[k] && this.slots[k]?.encryptedPayload !== 'LOCAL_DEVICE_KEY') {
+          if (uid && k !== 'custom_1' && this.slots[k] && this.slots[k]?.encryptedPayload !== 'LOCAL_DEVICE_KEY') {
             try {
               await updateDoc(doc(db, 'users', uid, 'aiKeys', k), {
                 status: upd.status,
@@ -966,8 +1036,8 @@ class AIProviderManager {
       }
     }
 
-    const usedProvider: 'gemini' | 'openai' | null =
-      json.provider === 'gemini' || json.provider === 'openai' ? json.provider : null;
+    const usedProvider: 'gemini' | 'openai' | 'custom' | null =
+      json.provider === 'gemini' || json.provider === 'openai' || json.provider === 'custom' ? json.provider : null;
     const tokensAdd = Math.max(0, Math.floor(Number(json.usageEstimate?.totalTokensEstimate) || 0));
     const costAdd = Math.max(0, Number(json.usageEstimate?.approxCostUsd) || 0);
 
@@ -980,6 +1050,7 @@ class AIProviderManager {
         totalRequests: this.usage.totalRequests + 1,
         geminiRequests: this.usage.geminiRequests + (usedProvider === 'gemini' ? 1 : 0),
         openaiRequests: this.usage.openaiRequests + (usedProvider === 'openai' ? 1 : 0),
+        customRequests: (this.usage.customRequests || 0) + (usedProvider === 'custom' ? 1 : 0),
         estimatedTokens: this.usage.estimatedTokens + tokensAdd,
         estimatedCostUsd: Number((this.usage.estimatedCostUsd + costAdd).toFixed(6))
       };
@@ -1042,7 +1113,8 @@ class AIProviderManager {
         body,
         slots: this.localVault,
         routing: env.routingConfig,
-        requestedModel: env.model
+        requestedModel: env.model,
+        customConfig: this.customConfig
       });
       await this.handleExecutionResponse(directJson).catch(() => {});
       return { ok: true, status: 200, json: directJson };
@@ -1066,7 +1138,8 @@ class AIProviderManager {
           body,
           slots: this.localVault,
           routing: env.routingConfig,
-          requestedModel: env.model
+          requestedModel: env.model,
+          customConfig: this.customConfig
         });
         await this.handleExecutionResponse(directJson).catch(() => {});
         return { ok: true, status: 200, json: directJson };
@@ -1079,7 +1152,8 @@ class AIProviderManager {
         body,
         slots: this.localVault,
         routing: env.routingConfig,
-        requestedModel: env.model
+        requestedModel: env.model,
+        customConfig: this.customConfig
       });
       await this.handleExecutionResponse(directJson).catch(() => {});
       return { ok: true, status: 200, json: directJson };
@@ -1110,7 +1184,8 @@ class AIProviderManager {
         body,
         slots: this.localVault,
         routing: env.routingConfig,
-        requestedModel: env.model
+        requestedModel: env.model,
+        customConfig: this.customConfig
       });
       await this.handleExecutionResponse(directJson).catch(() => {});
       return { ok: true, status: 200, json: directJson };
@@ -1134,7 +1209,8 @@ class AIProviderManager {
           body,
           slots: this.localVault,
           routing: env.routingConfig,
-          requestedModel: env.model
+          requestedModel: env.model,
+          customConfig: this.customConfig
         });
         await this.handleExecutionResponse(directJson).catch(() => {});
         return { ok: true, status: 200, json: directJson };
@@ -1147,7 +1223,8 @@ class AIProviderManager {
         body,
         slots: this.localVault,
         routing: env.routingConfig,
-        requestedModel: env.model
+        requestedModel: env.model,
+        customConfig: this.customConfig
       });
       await this.handleExecutionResponse(directJson).catch(() => {});
       return { ok: true, status: 200, json: directJson };

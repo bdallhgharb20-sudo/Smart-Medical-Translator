@@ -3,18 +3,24 @@ package com.smartmedicaltranslator.app.ui
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.MediaScannerConnection
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Base64
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -22,18 +28,25 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.smartmedicaltranslator.app.SmartMedicalApp
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
  * Hybrid Offline-First Activity for Smart Medical Translator.
  * Loads bundled React + PDF + Tesseract assets locally from assets/www & assets/tessdata,
- * enables full HTTPS internet access for Gemini/OpenAI/GitHub directly from the device,
- * and persists personal API keys reliably in Android SharedPreferences.
+ * provides native async HTTP transport + MediaStore Downloads + persistent SharedPreferences vault.
  */
 class WebViewActivity : ComponentActivity() {
 
@@ -41,10 +54,12 @@ class WebViewActivity : ComponentActivity() {
         const val LOCAL_ORIGIN_HOST = "appassets.androidplatform.net"
         const val PREFS_VAULT_NAME = "smt_secure_vault"
         const val PREFS_VAULT_KEY = "local_ai_vault_json"
+        const val PREFS_VERSION_KEY = "last_installed_version_code"
     }
 
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private val httpExecutor: ExecutorService = Executors.newCachedThreadPool()
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -67,7 +82,13 @@ class WebViewActivity : ComponentActivity() {
         fun getApiBaseUrl(): String = ""
 
         @JavascriptInterface
-        fun getAppVersion(): String = "2.0.0"
+        fun getAppVersion(): String {
+            return try {
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "2.2.0"
+            } catch (_: Exception) {
+                "2.2.0"
+            }
+        }
 
         @JavascriptInterface
         fun isNetworkAvailable(): Boolean {
@@ -75,9 +96,32 @@ class WebViewActivity : ComponentActivity() {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                     ?: return true
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    val net = cm.activeNetwork ?: return false
-                    val caps = cm.getNetworkCapabilities(net) ?: return false
-                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    val active = cm.activeNetwork
+                    if (active != null) {
+                        val caps = cm.getNetworkCapabilities(active)
+                        if (caps != null && (
+                                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                            )
+                        ) {
+                            return true
+                        }
+                    }
+                    // Fallback: check all registered networks (helps on VPN/OEM ROM quirks)
+                    @Suppress("DEPRECATION")
+                    for (net in cm.allNetworks) {
+                        val caps = cm.getNetworkCapabilities(net) ?: continue
+                        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                        ) {
+                            return true
+                        }
+                    }
+                    false
                 } else {
                     @Suppress("DEPRECATION")
                     cm.activeNetworkInfo?.isConnected == true
@@ -106,6 +150,172 @@ class WebViewActivity : ComponentActivity() {
                     .getString(PREFS_VAULT_KEY, "") ?: ""
             } catch (_: Exception) {
                 ""
+            }
+        }
+
+        @JavascriptInterface
+        fun saveAppSetting(key: String, value: String) {
+            try {
+                val cleanKey = key.trim().take(80)
+                if (cleanKey.isEmpty()) return
+                val editor = getSharedPreferences(PREFS_VAULT_NAME, Context.MODE_PRIVATE).edit()
+                if (value.isEmpty()) {
+                    editor.remove("setting_$cleanKey")
+                } else {
+                    editor.putString("setting_$cleanKey", value)
+                }
+                editor.apply()
+            } catch (_: Exception) {
+                // ignore
+            }
+        }
+
+        @JavascriptInterface
+        fun loadAppSetting(key: String): String {
+            return try {
+                val cleanKey = key.trim().take(80)
+                if (cleanKey.isEmpty()) return ""
+                getSharedPreferences(PREFS_VAULT_NAME, Context.MODE_PRIVATE)
+                    .getString("setting_$cleanKey", "") ?: ""
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+        @JavascriptInterface
+        fun httpRequestAsync(
+            requestId: String,
+            urlStr: String,
+            method: String,
+            headersJson: String,
+            bodyStr: String
+        ) {
+            httpExecutor.execute {
+                val resultJson = JSONObject()
+                var conn: HttpURLConnection? = null
+                try {
+                    val parsedUrl = URL(urlStr)
+                    conn = (parsedUrl.openConnection() as HttpURLConnection).apply {
+                        requestMethod = if (method.isBlank()) "GET" else method.uppercase()
+                        instanceFollowRedirects = true
+                        connectTimeout = 20000
+                        readTimeout = 45000
+                        useCaches = false
+                    }
+
+                    if (headersJson.isNotBlank()) {
+                        try {
+                            val hObj = JSONObject(headersJson)
+                            val keys = hObj.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                val v = hObj.optString(k, "")
+                                if (k.isNotBlank() && v.isNotBlank()) {
+                                    conn.setRequestProperty(k, v)
+                                }
+                            }
+                        } catch (_: Exception) {
+                            // ignore invalid header json
+                        }
+                    }
+
+                    val upperMethod = conn.requestMethod
+                    if ((upperMethod == "POST" || upperMethod == "PUT" || upperMethod == "PATCH") && bodyStr.isNotEmpty()) {
+                        conn.doOutput = true
+                        val bytes = bodyStr.toByteArray(StandardCharsets.UTF_8)
+                        conn.outputStream.use { os ->
+                            os.write(bytes)
+                            os.flush()
+                        }
+                    }
+
+                    val status = conn.responseCode
+                    val stream = if (status in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+                    val responseBody = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
+
+                    resultJson.put("ok", status in 200..299)
+                    resultJson.put("status", status)
+                    resultJson.put("body", responseBody)
+                } catch (e: Exception) {
+                    resultJson.put("ok", false)
+                    resultJson.put("status", 0)
+                    resultJson.put("body", "")
+                    resultJson.put("error", e.message ?: "Native HTTP error")
+                } finally {
+                    try {
+                        conn?.disconnect()
+                    } catch (_: Exception) {
+                    }
+                }
+
+                val payloadLiteral = JSONObject.quote(resultJson.toString())
+                val idLiteral = JSONObject.quote(requestId)
+                runOnUiThread {
+                    if (::webView.isInitialized) {
+                        webView.evaluateJavascript(
+                            "window.__smtNativeHttpResolve && window.__smtNativeHttpResolve($idLiteral, $payloadLiteral);",
+                            null
+                        )
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun saveBase64File(filename: String, mimeType: String, base64Data: String): String {
+            val out = JSONObject()
+            return try {
+                val safeName = filename
+                    .replace(Regex("[\\\\/:*?\"<>|]+"), "_")
+                    .trim()
+                    .ifEmpty { "SmartMedical_${System.currentTimeMillis()}.bin" }
+                val pureBase64 = if (base64Data.contains(",")) base64Data.substringAfter(",") else base64Data
+                val bytes = Base64.decode(pureBase64.trim(), Base64.DEFAULT)
+                val cleanMime = mimeType.ifBlank { "application/octet-stream" }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, cleanMime)
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                    val resolver = contentResolver
+                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IllegalStateException("MediaStore URI failed")
+                    resolver.openOutputStream(uri)?.use { stream ->
+                        stream.write(bytes)
+                        stream.flush()
+                    } ?: throw IllegalStateException("Cannot open output stream")
+                    values.clear()
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                } else {
+                    @Suppress("DEPRECATION")
+                    val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    if (!downloadsDir.exists()) downloadsDir.mkdirs()
+                    val destFile = File(downloadsDir, safeName)
+                    FileOutputStream(destFile).use { fos ->
+                        fos.write(bytes)
+                        fos.flush()
+                    }
+                    MediaScannerConnection.scanFile(this@WebViewActivity, arrayOf(destFile.absolutePath), arrayOf(cleanMime), null)
+                }
+
+                runOnUiThread {
+                    Toast.makeText(
+                        this@WebViewActivity,
+                        "تم حفظ الملف في التنزيلات: $safeName",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                out.put("ok", true)
+                out.put("savedPath", "Downloads/$safeName")
+                out.toString()
+            } catch (e: Exception) {
+                out.put("ok", false)
+                out.put("error", e.message ?: "File save failed")
+                out.toString()
             }
         }
 
@@ -139,6 +349,25 @@ class WebViewActivity : ComponentActivity() {
         setContentView(webView)
         requestRuntimePermissions()
 
+        // Clear stale WebView disk/cache whenever APK upgrades to prevent version mismatches
+        try {
+            val prefs = getSharedPreferences(PREFS_VAULT_NAME, Context.MODE_PRIVATE)
+            val pInfo = packageManager.getPackageInfo(packageName, 0)
+            val currentVerCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pInfo.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                pInfo.versionCode.toLong()
+            }
+            val lastVerCode = prefs.getLong(PREFS_VERSION_KEY, -1L)
+            if (lastVerCode != currentVerCode) {
+                webView.clearCache(true)
+                prefs.edit().putLong(PREFS_VERSION_KEY, currentVerCode).apply()
+            }
+        } catch (_: Exception) {
+            // ignore cache clear check errors
+        }
+
         CookieManager.getInstance().setAcceptCookie(true)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
@@ -162,11 +391,25 @@ class WebViewActivity : ComponentActivity() {
 
         webView.addJavascriptInterface(AndroidNativeBridge(), "AndroidNative")
 
+        webView.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+            try {
+                if (url.startsWith("data:", ignoreCase = true)) {
+                    val base64Part = url.substringAfter(",")
+                    val guessedName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                    AndroidNativeBridge().saveBase64File(guessedName, mimeType ?: "application/octet-stream", base64Part)
+                } else if (url.startsWith("http://") || url.startsWith("https://")) {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                }
+            } catch (_: Exception) {
+                // ignore download dispatch failure
+            }
+        }
+
         webView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 view?.evaluateJavascript(
-                    "window.__ANDROID_APK_MODE__ = true;",
+                    "window.__ANDROID_APK_MODE__ = true; window.__ANDROID_NATIVE_HTTP__ = true;",
                     null
                 )
             }
@@ -279,6 +522,14 @@ class WebViewActivity : ComponentActivity() {
         } else {
             webView.loadUrl("about:blank")
         }
+    }
+
+    override fun onDestroy() {
+        try {
+            httpExecutor.shutdownNow()
+        } catch (_: Exception) {
+        }
+        super.onDestroy()
     }
 
     private fun guessMimeType(path: String): String {

@@ -246,13 +246,13 @@ export const OfflineModelsScreen: React.FC<OfflineModelsScreenProps> = ({
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <a
-            href="https://gofile.io/d/nORarnQr"
+            href="https://github.com/bdallhgharb20-sudo/Smart-Medical-Translator/releases/latest"
             target="_blank"
             rel="noopener noreferrer"
             className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all"
           >
             <DownloadCloud className="w-3.5 h-3.5" />
-            <span>تحميل حزمة APK الرسمية (53 MB)</span>
+            <span>تحميل حزمة APK الرسمية (v2.2.0)</span>
             <ExternalLink className="w-3 h-3 opacity-70" />
           </a>
         </div>

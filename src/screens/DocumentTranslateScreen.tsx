@@ -52,16 +52,14 @@ import { InterlinearWordView } from '../components/InterlinearWordView';
 import { ArabicTranslationAppearanceControls } from '../components/ArabicTranslationAppearanceControls';
 import { cleanExtractedMedicalLines, cleanExtractedMedicalText } from '../core/translation/textCleaner';
 import { aiSettingsService, getArabicContrastStyle, TranslationPreferences } from '../core/ai/AISettingsService';
-import * as pdfjsLib from 'pdfjs-dist';
+import { pdfjsLib, ensurePdfWorker } from '../core/pdf/pdfWorkerSetup';
 import mammoth from 'mammoth';
 
 const PDF_BATCH_SIZE = 15;
 const MAX_SUPPORTED_PDF_PAGES = 500;
 
-// Configure PDF.js worker with local offline asset (avoids CDN fetch & HTTP error)
-if (typeof window !== 'undefined') {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.js';
-}
+// Configure PDF.js worker bound directly to installed pdfjs-dist version
+ensurePdfWorker();
 
 interface DocumentTranslateScreenProps {
   connectivity: AppConnectivityMode;

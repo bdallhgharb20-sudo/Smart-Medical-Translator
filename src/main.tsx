@@ -5,20 +5,41 @@ import App from './App.tsx';
 import { AuthProvider } from './core/auth/AuthContext.tsx';
 import './index.css';
 
+import { isAndroidAppMode } from './core/api/apiUrl.ts';
+
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-  registerSW({
-    immediate: true,
-    onOfflineReady() {
-      window.dispatchEvent(new CustomEvent('smt-pwa-offline-ready'));
-    },
-    onRegisteredSW(_swUrl, registration) {
-      if (registration) {
-        setInterval(() => {
-          registration.update().catch(() => {});
-        }, 60 * 60 * 1000);
-      }
-    },
-  });
+  if (isAndroidAppMode()) {
+    navigator.serviceWorker
+      .getRegistrations()
+      .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+      .catch(() => {});
+    if (typeof caches !== 'undefined') {
+      caches
+        .keys()
+        .then((names) =>
+          Promise.all(
+            names
+              .filter((n) => n !== 'smt-offline-vault-v1')
+              .map((n) => caches.delete(n))
+          )
+        )
+        .catch(() => {});
+    }
+  } else {
+    registerSW({
+      immediate: true,
+      onOfflineReady() {
+        window.dispatchEvent(new CustomEvent('smt-pwa-offline-ready'));
+      },
+      onRegisteredSW(_swUrl, registration) {
+        if (registration) {
+          setInterval(() => {
+            registration.update().catch(() => {});
+          }, 60 * 60 * 1000);
+        }
+      },
+    });
+  }
 }
 
 class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean; error: any }> {

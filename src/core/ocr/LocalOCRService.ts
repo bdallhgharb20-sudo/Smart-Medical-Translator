@@ -6,16 +6,14 @@
  * والتحقق من جودة النصوص وإبراز الكلمات غير الواضحة (Unclear Extractions) للمراجعة.
  */
 
-import * as pdfjsLib from 'pdfjs-dist';
+import { pdfjsLib, ensurePdfWorker } from '../pdf/pdfWorkerSetup';
 import { ImageAnnotationBox } from '../../types';
 import { realOCRService, OCRProcessingResult } from './RealOCRService';
 import { medicalDictionaryService } from '../dictionary/MedicalDictionaryService';
 import { dictionaryService } from '../dictionary/DictionaryService';
 
-// Ensure PDF.js worker is configured locally
-if (typeof window !== 'undefined' && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.js';
-}
+// Ensure PDF.js worker matches installed pdfjs-dist version
+ensurePdfWorker();
 
 export interface SampleMedicalImage {
   id: string;

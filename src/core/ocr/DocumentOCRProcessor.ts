@@ -8,7 +8,7 @@
  * 4. إدارة المهام بمعرّفات فريدة وعزل نتائج الملفات السابقة.
  */
 
-import * as pdfjsLib from 'pdfjs-dist';
+import { pdfjsLib, ensurePdfWorker } from '../pdf/pdfWorkerSetup';
 import mammoth from 'mammoth';
 import { realOCRService, OCRWordResult } from './RealOCRService';
 import { medicalTranslationEngine, WordTranslationToken, SentenceTranslationResult } from '../translation/MedicalTranslationEngine';
@@ -16,10 +16,8 @@ import { translationLayoutEngine, PlacedCallout } from '../layout/TranslationLay
 import { memoryManager } from '../device/MemoryManager';
 import { AppConnectivityMode } from '../../types';
 
-// تهيئة مسار عامل تشغيل PDF المحلي
-if (typeof window !== 'undefined' && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.js';
-}
+// تهيئة مسار عامل تشغيل PDF المتزامن
+ensurePdfWorker();
 
 export interface ExtractedPageItem {
   pageNumber: number;

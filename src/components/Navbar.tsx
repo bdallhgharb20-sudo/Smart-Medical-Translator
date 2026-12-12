@@ -136,7 +136,11 @@ export const Navbar: React.FC<NavbarProps> = ({
               <>
                 <Sparkles className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                 <span className="hidden sm:inline">
-                  {aiConfig.provider === 'openai' ? 'ChatGPT نشط' : 'Gemini نشط'}
+                  {aiConfig.provider === 'openai'
+                    ? 'ChatGPT نشط'
+                    : aiConfig.provider === 'custom'
+                      ? aiConfig.providersStatus?.custom?.label || 'مزود مخصص'
+                      : 'Gemini نشط'}
                 </span>
               </>
             ) : (

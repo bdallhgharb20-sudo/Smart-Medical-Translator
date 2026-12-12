@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   cleanAndValidateApiKey,
   maskApiKey,
@@ -11,6 +13,7 @@ import {
   executeDirectProcess,
   executeDirectChat,
   DirectRoutingConfig,
+  DirectSlotId,
   LocalVaultKeySlot
 } from './DirectClientAI';
 
@@ -23,8 +26,8 @@ const defaultRouting: DirectRoutingConfig = {
   openaiKeyPriority: 'key_1_first'
 };
 
-test('cleanAndValidateApiKey trims quotes/zero-width chars and detects cross-provider keys', () => {
-  const validG = cleanAndValidateApiKey('gemini', '  "AIzaSyDemoValidKey1234567890"  ');
+test('cleanAndValidateApiKey trims quotes/zero-width/newlines/Bearer and detects cross-provider keys', () => {
+  const validG = cleanAndValidateApiKey('gemini', '  "AIzaSyDemo\nValidKey\u200B1234567890"  ');
   assert.equal(validG.valid, true);
   assert.equal(validG.cleaned, 'AIzaSyDemoValidKey1234567890');
 
@@ -32,12 +35,26 @@ test('cleanAndValidateApiKey trims quotes/zero-width chars and detects cross-pro
   assert.equal(wrongSlot.valid, false);
   assert.match(wrongSlot.error || '', /OpenAI/);
 
-  const validO = cleanAndValidateApiKey('openai', 'sk-proj-1234567890abcdefghij');
+  const validO = cleanAndValidateApiKey('openai', 'Bearer sk-proj-1234567890\nabcdefghij');
   assert.equal(validO.valid, true);
+  assert.equal(validO.cleaned, 'sk-proj-1234567890abcdefghij');
 
   const wrongOpenAISlot = cleanAndValidateApiKey('openai', 'AIzaSyDemoValidKey1234567890');
   assert.equal(wrongOpenAISlot.valid, false);
   assert.match(wrongOpenAISlot.error || '', /Gemini/);
+
+  const validCustom = cleanAndValidateApiKey('custom', 'Bearer gsk_1234567890abcdefghij');
+  assert.equal(validCustom.valid, true);
+  assert.equal(validCustom.cleaned, 'gsk_1234567890abcdefghij');
+
+  const localOllama = cleanAndValidateApiKey('custom', '', {
+    label: 'Ollama',
+    baseUrl: 'http://localhost:11434/v1',
+    modelName: 'llama3.1',
+    protocol: 'openai_compatible'
+  });
+  assert.equal(localOllama.valid, true);
+  assert.equal(localOllama.cleaned, '');
 });
 
 test('maskApiKey and sanitizeKeyFromMessage hide raw secrets', () => {
@@ -46,7 +63,7 @@ test('maskApiKey and sanitizeKeyFromMessage hide raw secrets', () => {
   assert.equal(masked.endsWith('5678'), true);
   assert.equal(masked.includes('DemoKey'), false);
 
-  const sanitized = sanitizeKeyFromMessage('Failed with AIzaSySecretKey1234567890 and sk-1234567890abcdef', [
+  const sanitized = sanitizeKeyFromMessage('Failed with AIzaSySecretKey1234567890 and sk-1234567890abcdef and gsk_1234567890abcdef', [
     'AIzaSySecretKey1234567890'
   ]);
   assert.equal(sanitized.includes('SecretKey'), false);
@@ -67,7 +84,7 @@ test('getGeminiModelCandidates maps internal aliases to real public Gemini model
 });
 
 test('buildLocalCandidateChain respects priority order and autoFallbackEnabled', () => {
-  const slots: Record<'gemini_1' | 'gemini_2' | 'openai_1' | 'openai_2', LocalVaultKeySlot | null> = {
+  const slots: Record<DirectSlotId, LocalVaultKeySlot | null> = {
     gemini_1: {
       slotId: 'gemini_1',
       provider: 'gemini',
@@ -92,7 +109,8 @@ test('buildLocalCandidateChain respects priority order and autoFallbackEnabled',
       status: 'valid',
       updatedAt: '2026-01-01'
     },
-    openai_2: null
+    openai_2: null,
+    custom_1: null
   };
 
   const chain = buildLocalCandidateChain(slots, {
@@ -146,8 +164,99 @@ test('testKeyLiveDirect falls back from 404 model to next Gemini model and succe
   assert.equal(calls.length, 2);
 });
 
+test('testKeyLiveDirect preserves untested status when network fails', async () => {
+  const failingFetch: typeof fetch = (async () => {
+    throw new TypeError('Failed to fetch');
+  }) as typeof fetch;
+
+  const res = await testKeyLiveDirect({
+    provider: 'gemini',
+    apiKey: 'AIzaSyOfflineNetworkKey12345',
+    fetchFn: failingFetch
+  });
+
+  assert.equal(res.valid, false);
+  assert.equal(res.status, 'untested');
+  assert.equal(res.isNetworkError, true);
+});
+
+test('testKeyLiveDirect and executeDirectProcess support custom OpenAI-compatible and Anthropic providers', async () => {
+  let compatCalls = 0;
+  const compatFetch: typeof fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    compatCalls += 1;
+    const payload = JSON.parse(String(init?.body || '{}'));
+    if (payload.response_format) {
+      return new Response('response_format unsupported', { status: 400 });
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ translation: 'تصلب الشرايين' }) } }]
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const customCfg = {
+    label: 'DeepSeek AI',
+    baseUrl: 'https://api.deepseek.com/v1',
+    modelName: 'deepseek-chat',
+    protocol: 'openai_compatible' as const
+  };
+
+  const slots: Record<DirectSlotId, LocalVaultKeySlot | null> = {
+    gemini_1: null,
+    gemini_2: null,
+    openai_1: null,
+    openai_2: null,
+    custom_1: {
+      slotId: 'custom_1',
+      provider: 'custom',
+      rawKey: 'sk-deepseek-validkey1234567890',
+      maskedKey: 'sk-dee••••7890',
+      status: 'valid',
+      updatedAt: '2026-01-01'
+    }
+  };
+
+  const outcome = await executeDirectProcess({
+    body: { action: 'translate', text: 'Atherosclerosis' },
+    slots,
+    routing: { ...defaultRouting, primaryProvider: 'custom' },
+    requestedModel: 'custom-provider',
+    customConfig: customCfg,
+    fetchFn: compatFetch
+  });
+
+  assert.equal(outcome.success, true);
+  assert.equal(outcome.provider, 'custom');
+  assert.equal(outcome.data.translation, 'تصلب الشرايين');
+  assert.equal(compatCalls, 2);
+
+  const claudeFetch: typeof fetch = (async () => {
+    return new Response(
+      JSON.stringify({ content: [{ type: 'text', text: 'OK' }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const claudeTest = await testKeyLiveDirect({
+    provider: 'custom',
+    apiKey: 'sk-ant-api03-validclaude123456789',
+    customConfig: {
+      label: 'Anthropic Claude',
+      baseUrl: 'https://api.anthropic.com/v1',
+      modelName: 'claude-3-5-sonnet-latest',
+      protocol: 'anthropic'
+    },
+    fetchFn: claudeFetch
+  });
+
+  assert.equal(claudeTest.valid, true);
+  assert.equal(claudeTest.status, 'valid');
+});
+
 test('executeDirectProcess falls back on 429 quota to second key and filters hallucinated OCR tokens', async () => {
-  const slots: Record<'gemini_1' | 'gemini_2' | 'openai_1' | 'openai_2', LocalVaultKeySlot | null> = {
+  const slots: Record<DirectSlotId, LocalVaultKeySlot | null> = {
     gemini_1: {
       slotId: 'gemini_1',
       provider: 'gemini',
@@ -165,7 +274,8 @@ test('executeDirectProcess falls back on 429 quota to second key and filters hal
       updatedAt: '2026-01-01'
     },
     openai_1: null,
-    openai_2: null
+    openai_2: null,
+    custom_1: null
   };
 
   const fakeFetch: typeof fetch = (async (input: RequestInfo | URL) => {
@@ -216,7 +326,7 @@ test('executeDirectProcess falls back on 429 quota to second key and filters hal
 });
 
 test('executeDirectChat succeeds with OpenAI slot when Gemini has no keys', async () => {
-  const slots: Record<'gemini_1' | 'gemini_2' | 'openai_1' | 'openai_2', LocalVaultKeySlot | null> = {
+  const slots: Record<DirectSlotId, LocalVaultKeySlot | null> = {
     gemini_1: null,
     gemini_2: null,
     openai_1: {
@@ -227,7 +337,8 @@ test('executeDirectChat succeeds with OpenAI slot when Gemini has no keys', asyn
       status: 'valid',
       updatedAt: '2026-01-01'
     },
-    openai_2: null
+    openai_2: null,
+    custom_1: null
   };
 
   const fakeFetch: typeof fetch = (async () => {
@@ -252,4 +363,13 @@ test('executeDirectChat succeeds with OpenAI slot when Gemini has no keys', asyn
   assert.equal(outcome.success, true);
   assert.equal(outcome.provider, 'openai');
   assert.match(outcome.reply, /Myocardial Infarction/);
+});
+
+test('public pdf.worker.min.mjs matches installed pdfjs-dist version', () => {
+  const pkgPath = path.resolve(process.cwd(), 'node_modules/pdfjs-dist/package.json');
+  const workerPath = path.resolve(process.cwd(), 'public/pdf.worker.min.mjs');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  const workerHead = fs.readFileSync(workerPath, 'utf8').slice(0, 6000);
+  assert.equal(pkg.version, '6.5.438');
+  assert.ok(workerHead.includes('6.5.438'), 'public/pdf.worker.min.mjs must match pdfjs-dist 6.5.438');
 });

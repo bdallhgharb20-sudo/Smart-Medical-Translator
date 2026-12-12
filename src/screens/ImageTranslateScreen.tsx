@@ -55,11 +55,9 @@ import { LiveCameraModal } from '../components/LiveCameraModal';
 import { ImageCropModal } from '../components/ImageCropModal';
 import { extractPdfPageVisualAndWords, mergeVectorAndDiagramWords } from '../core/ocr/pdfPageWordExtractor';
 import { layoutArabicBandSlots } from '../core/layout/PdfInterlinearBandLayout';
-import * as pdfjsLib from 'pdfjs-dist';
+import { pdfjsLib, ensurePdfWorker } from '../core/pdf/pdfWorkerSetup';
 
-if (typeof window !== 'undefined' && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.js';
-}
+ensurePdfWorker();
 
 interface ImageTranslateScreenProps {
   connectivity: AppConnectivityMode;

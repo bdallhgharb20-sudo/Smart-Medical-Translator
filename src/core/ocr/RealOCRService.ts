@@ -157,7 +157,7 @@ class RealOCRService {
       const worker = await Tesseract.createWorker(lang, 1, {
         langPath: '/tessdata',
         workerPath: '/tesseract/worker.min.js',
-        corePath: '/tesseract',
+        corePath: '/tesseract/tesseract-core-lstm.wasm.js',
         gzip: false,
         cacheMethod: 'readOnly'
       });

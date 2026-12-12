@@ -6,11 +6,18 @@ export type GeminiModelId =
   | 'gemini-3.5-flash-lite'
   | 'gemini-3.1-flash-lite';
 export type OpenAIModelId = 'gpt-4o' | 'gpt-4o-mini' | 'gpt-4.1';
-export type AIModelId = GeminiModelId | OpenAIModelId;
+export type CustomModelId = 'custom-provider';
+export type AIModelId = GeminiModelId | OpenAIModelId | CustomModelId;
 import { hasBackendServer, resolveApiUrl } from '../api/apiUrl';
-import { loadLocalVault, persistLocalVault, testKeyLiveDirect } from './DirectClientAI';
+import {
+  isLocalCustomEndpoint,
+  loadCustomProviderConfig,
+  loadLocalVault,
+  persistLocalVault,
+  testKeyLiveDirect
+} from './DirectClientAI';
 
-export type AIProviderId = 'gemini' | 'openai' | 'offline_only';
+export type AIProviderId = 'gemini' | 'openai' | 'custom' | 'offline_only';
 
 export type ExplanationDepth = 'clinical_concise' | 'academic_detailed';
 export type SpecialtyFocus =
@@ -79,6 +86,7 @@ export const ALL_AI_MODELS: AIModelOption[] = [
 export interface ProvidersStatus {
   gemini: { configured: boolean; models: GeminiModelId[] };
   openai: { configured: boolean; models: OpenAIModelId[] };
+  custom: { configured: boolean; label: string; modelName: string };
 }
 
 export const ARABIC_FONT_SIZES = [14, 16, 18, 20, 22, 24, 26, 28, 30, 32] as const;
@@ -211,7 +219,8 @@ const PREFS_STORAGE_KEY = 'smt_translation_prefs';
 
 const DEFAULT_PROVIDERS_STATUS: ProvidersStatus = {
   gemini: { configured: false, models: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'] },
-  openai: { configured: false, models: ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1'] }
+  openai: { configured: false, models: ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1'] },
+  custom: { configured: false, label: 'DeepSeek / مزود مخصص', modelName: 'deepseek-chat' }
 };
 
 const DEFAULT_PREFS: TranslationPreferences = {
@@ -263,7 +272,12 @@ class AISettingsService {
     return model === 'gpt-4o' || model === 'gpt-4o-mini' || model === 'gpt-4.1';
   }
 
+  private isCustomModel(model?: string): model is CustomModelId {
+    return model === 'custom-provider';
+  }
+
   private sanitizeModel(model?: string): AIModelId {
+    if (this.isCustomModel(model)) return 'custom-provider';
     if (this.isOpenAIModel(model)) return model;
     if (model === 'gemini-2.5-pro') return 'gemini-2.5-pro';
     if (model === 'gemini-2.0-flash' || model === 'gemini-3.5-flash-lite' || model === 'gemini-3.1-flash-lite') {
@@ -285,9 +299,12 @@ class AISettingsService {
         const sanitizedModel = this.sanitizeModel(parsed.model);
         const inferredProvider: AIProviderId = preferOffline
           ? 'offline_only'
-          : this.isOpenAIModel(sanitizedModel)
-            ? 'openai'
-            : 'gemini';
+          : this.isCustomModel(sanitizedModel)
+            ? 'custom'
+            : this.isOpenAIModel(sanitizedModel)
+              ? 'openai'
+              : 'gemini';
+        const customCfg = loadCustomProviderConfig();
         this.config = {
           provider: inferredProvider,
           model: sanitizedModel,
@@ -295,7 +312,15 @@ class AISettingsService {
           serverAvailable: Boolean(parsed.serverAvailable),
           isValidated: Boolean(parsed.isValidated),
           lastTestedAt: parsed.lastTestedAt,
-          providersStatus: parsed.providersStatus || DEFAULT_PROVIDERS_STATUS
+          providersStatus: {
+            gemini: parsed.providersStatus?.gemini || DEFAULT_PROVIDERS_STATUS.gemini,
+            openai: parsed.providersStatus?.openai || DEFAULT_PROVIDERS_STATUS.openai,
+            custom: parsed.providersStatus?.custom || {
+              configured: false,
+              label: customCfg.label,
+              modelName: customCfg.modelName
+            }
+          }
         };
       }
 
@@ -346,7 +371,8 @@ class AISettingsService {
       ...this.config,
       providersStatus: {
         gemini: { ...this.config.providersStatus.gemini },
-        openai: { ...this.config.providersStatus.openai }
+        openai: { ...this.config.providersStatus.openai },
+        custom: { ...(this.config.providersStatus.custom || DEFAULT_PROVIDERS_STATUS.custom) }
       }
     };
   }
@@ -379,19 +405,30 @@ class AISettingsService {
     return this.getConfig().providersStatus;
   }
 
-  public isProviderConfigured(provider: 'gemini' | 'openai'): boolean {
+  public isProviderConfigured(provider: 'gemini' | 'openai' | 'custom'): boolean {
     return Boolean(this.config.providersStatus?.[provider]?.configured);
   }
 
-  public syncUserVaultAvailability(hasGeminiUserKey: boolean, hasOpenAIUserKey: boolean, hasValidKey: boolean) {
+  public syncUserVaultAvailability(
+    hasGeminiUserKey: boolean,
+    hasOpenAIUserKey: boolean,
+    hasCustomUserKey: boolean,
+    hasValidKey: boolean
+  ) {
+    const customCfg = loadCustomProviderConfig();
     const nextGemini = Boolean(this.config.providersStatus.gemini.configured || hasGeminiUserKey);
     const nextOpenAI = Boolean(this.config.providersStatus.openai.configured || hasOpenAIUserKey);
-    const nextServerAvailable = nextGemini || nextOpenAI;
+    const nextCustom = Boolean(hasCustomUserKey);
+    const nextServerAvailable = nextGemini || nextOpenAI || nextCustom;
     const nextValidated = this.config.isValidated || hasValidKey;
+    const prevCustom = this.config.providersStatus.custom || DEFAULT_PROVIDERS_STATUS.custom;
 
     if (
       this.config.providersStatus.gemini.configured === nextGemini &&
       this.config.providersStatus.openai.configured === nextOpenAI &&
+      prevCustom.configured === nextCustom &&
+      prevCustom.label === customCfg.label &&
+      prevCustom.modelName === customCfg.modelName &&
       this.config.serverAvailable === nextServerAvailable &&
       this.config.isValidated === nextValidated
     ) {
@@ -404,7 +441,12 @@ class AISettingsService {
       isValidated: nextValidated,
       providersStatus: {
         gemini: { ...this.config.providersStatus.gemini, configured: nextGemini },
-        openai: { ...this.config.providersStatus.openai, configured: nextOpenAI }
+        openai: { ...this.config.providersStatus.openai, configured: nextOpenAI },
+        custom: {
+          configured: nextCustom,
+          label: customCfg.label,
+          modelName: customCfg.modelName
+        }
       }
     };
     this.persist();
@@ -450,17 +492,21 @@ class AISettingsService {
     } else if (json.needsServerKey) {
       const nextStatus: ProvidersStatus = {
         gemini: { ...this.config.providersStatus.gemini },
-        openai: { ...this.config.providersStatus.openai }
+        openai: { ...this.config.providersStatus.openai },
+        custom: { ...(this.config.providersStatus.custom || DEFAULT_PROVIDERS_STATUS.custom) }
       };
       if (json.provider === 'none') {
         nextStatus.gemini.configured = false;
         nextStatus.openai.configured = false;
+        nextStatus.custom.configured = false;
       } else if (json.provider === 'gemini') {
         nextStatus.gemini.configured = false;
       } else if (json.provider === 'openai') {
         nextStatus.openai.configured = false;
+      } else if (json.provider === 'custom') {
+        nextStatus.custom.configured = false;
       }
-      const anyAvailable = nextStatus.gemini.configured || nextStatus.openai.configured;
+      const anyAvailable = nextStatus.gemini.configured || nextStatus.openai.configured || nextStatus.custom.configured;
       this.config = {
         ...this.config,
         serverAvailable: anyAvailable,
@@ -487,7 +533,11 @@ class AISettingsService {
     const cleanModel = this.sanitizeModel(model);
     this.config = {
       ...this.config,
-      provider: this.isOpenAIModel(cleanModel) ? 'openai' : 'gemini',
+      provider: this.isCustomModel(cleanModel)
+        ? 'custom'
+        : this.isOpenAIModel(cleanModel)
+          ? 'openai'
+          : 'gemini',
       model: cleanModel,
       preferOffline: false
     };
@@ -499,9 +549,11 @@ class AISettingsService {
       ...this.config,
       provider: preferOffline
         ? 'offline_only'
-        : this.isOpenAIModel(this.config.model)
-          ? 'openai'
-          : 'gemini',
+        : this.isCustomModel(this.config.model)
+          ? 'custom'
+          : this.isOpenAIModel(this.config.model)
+            ? 'openai'
+            : 'gemini',
       preferOffline
     };
     this.persist();
@@ -509,8 +561,13 @@ class AISettingsService {
 
   public async checkServerAvailability(): Promise<boolean> {
     const localVault = loadLocalVault();
+    const customCfg = loadCustomProviderConfig();
     const localGemini = Boolean(localVault.gemini_1?.rawKey || localVault.gemini_2?.rawKey);
     const localOpenAI = Boolean(localVault.openai_1?.rawKey || localVault.openai_2?.rawKey);
+    const localCustom = Boolean(
+      localVault.custom_1 &&
+      (localVault.custom_1.rawKey || isLocalCustomEndpoint(customCfg.baseUrl))
+    );
     const localAnyValid = Object.values(localVault).some((s) => s?.status === 'valid');
 
     let serverGemini = false;
@@ -536,22 +593,43 @@ class AISettingsService {
 
     const geminiConfigured = localGemini || serverGemini;
     const openaiConfigured = localOpenAI || serverOpenAI;
-    const available = geminiConfigured || openaiConfigured;
+    const customConfigured = localCustom;
+    const available = geminiConfigured || openaiConfigured || customConfigured;
 
     let nextModel = this.config.model;
     let nextProvider: AIProviderId = this.config.preferOffline
       ? 'offline_only'
-      : this.isOpenAIModel(nextModel)
-        ? 'openai'
-        : 'gemini';
+      : this.isCustomModel(nextModel)
+        ? 'custom'
+        : this.isOpenAIModel(nextModel)
+          ? 'openai'
+          : 'gemini';
 
     if (!this.config.preferOffline) {
-      if (this.isOpenAIModel(nextModel) && !openaiConfigured && geminiConfigured) {
-        nextModel = 'gemini-2.5-flash';
-        nextProvider = 'gemini';
-      } else if (!this.isOpenAIModel(nextModel) && !geminiConfigured && openaiConfigured) {
-        nextModel = 'gpt-4o-mini';
-        nextProvider = 'openai';
+      if (this.isCustomModel(nextModel) && !customConfigured) {
+        if (geminiConfigured) {
+          nextModel = 'gemini-2.5-flash';
+          nextProvider = 'gemini';
+        } else if (openaiConfigured) {
+          nextModel = 'gpt-4o-mini';
+          nextProvider = 'openai';
+        }
+      } else if (this.isOpenAIModel(nextModel) && !openaiConfigured) {
+        if (geminiConfigured) {
+          nextModel = 'gemini-2.5-flash';
+          nextProvider = 'gemini';
+        } else if (customConfigured) {
+          nextModel = 'custom-provider';
+          nextProvider = 'custom';
+        }
+      } else if (!this.isOpenAIModel(nextModel) && !this.isCustomModel(nextModel) && !geminiConfigured) {
+        if (openaiConfigured) {
+          nextModel = 'gpt-4o-mini';
+          nextProvider = 'openai';
+        } else if (customConfigured) {
+          nextModel = 'custom-provider';
+          nextProvider = 'custom';
+        }
       }
     }
 
@@ -569,6 +647,11 @@ class AISettingsService {
         openai: {
           configured: openaiConfigured,
           models: data?.providers?.openai?.models || ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1']
+        },
+        custom: {
+          configured: customConfigured,
+          label: customCfg.label,
+          modelName: customCfg.modelName
         }
       }
     };
@@ -597,20 +680,27 @@ class AISettingsService {
 
   public async testServerConnection(model?: AIModelId): Promise<{ success: boolean; message: string }> {
     const targetModel = this.sanitizeModel(model || this.config.model);
-    const targetProvider: 'gemini' | 'openai' = this.isOpenAIModel(targetModel) ? 'openai' : 'gemini';
+    const targetProvider: 'gemini' | 'openai' | 'custom' = this.isCustomModel(targetModel)
+      ? 'custom'
+      : this.isOpenAIModel(targetModel)
+        ? 'openai'
+        : 'gemini';
 
-    // 1. If local key exists for this provider, test it directly via official provider API
     const localVault = loadLocalVault();
+    const customCfg = loadCustomProviderConfig();
     const localSlot =
-      targetProvider === 'openai'
-        ? localVault.openai_1 || localVault.openai_2
-        : localVault.gemini_1 || localVault.gemini_2;
+      targetProvider === 'custom'
+        ? localVault.custom_1
+        : targetProvider === 'openai'
+          ? localVault.openai_1 || localVault.openai_2
+          : localVault.gemini_1 || localVault.gemini_2;
 
-    if (localSlot?.rawKey) {
+    if (localSlot && (localSlot.rawKey || (targetProvider === 'custom' && isLocalCustomEndpoint(customCfg.baseUrl)))) {
       const live = await testKeyLiveDirect({
         provider: targetProvider,
-        apiKey: localSlot.rawKey,
-        model: targetModel
+        apiKey: localSlot.rawKey || '',
+        model: targetModel,
+        customConfig: customCfg
       });
       const nowIso = new Date().toISOString().slice(0, 40);
       localVault[localSlot.slotId] = {
@@ -624,7 +714,8 @@ class AISettingsService {
 
       const nextStatus: ProvidersStatus = {
         gemini: { ...this.config.providersStatus.gemini },
-        openai: { ...this.config.providersStatus.openai }
+        openai: { ...this.config.providersStatus.openai },
+        custom: { ...(this.config.providersStatus.custom || DEFAULT_PROVIDERS_STATUS.custom) }
       };
       nextStatus[targetProvider].configured = true;
 
@@ -642,11 +733,16 @@ class AISettingsService {
       return { success: live.valid, message: live.message };
     }
 
-    // 2. Otherwise check backend server if available
-    if (!hasBackendServer()) {
+    if (targetProvider === 'custom' || !hasBackendServer()) {
+      const providerLabel =
+        targetProvider === 'openai'
+          ? 'OpenAI'
+          : targetProvider === 'custom'
+            ? customCfg.label || 'المزود المخصص'
+            : 'Gemini';
       return {
         success: false,
-        message: `لا يوجد مفتاح ${targetProvider === 'openai' ? 'OpenAI' : 'Gemini'} محفوظ بعد. أضف مفتاحك في الحقل المخصص أعلاه أو في الإعدادات.`
+        message: `لا يوجد مفتاح ${providerLabel} محفوظ بعد. أضف مفتاحك في الحقل المخصص أعلاه أو في الإعدادات.`
       };
     }
 
@@ -660,7 +756,7 @@ class AISettingsService {
       if (!contentType.includes('application/json')) {
         return {
           success: false,
-          message: 'الخادم الوسيط غير متاح هنا. أضف مفتاح Gemini أو OpenAI الشخصي للعمل مباشرة عبر الإنترنت.'
+          message: 'الخادم الوسيط غير متاح هنا. أضف مفتاح Gemini أو OpenAI أو مزوداً مخصصاً للعمل مباشرة عبر الإنترنت.'
         };
       }
       const data = await response.json();
@@ -669,7 +765,8 @@ class AISettingsService {
       if (response.ok && data.success) {
         const nextStatus: ProvidersStatus = {
           gemini: { ...this.config.providersStatus.gemini },
-          openai: { ...this.config.providersStatus.openai }
+          openai: { ...this.config.providersStatus.openai },
+          custom: { ...(this.config.providersStatus.custom || DEFAULT_PROVIDERS_STATUS.custom) }
         };
         nextStatus[targetProvider].configured = true;
         this.config = {
@@ -691,7 +788,8 @@ class AISettingsService {
 
       const nextStatus: ProvidersStatus = {
         gemini: { ...this.config.providersStatus.gemini },
-        openai: { ...this.config.providersStatus.openai }
+        openai: { ...this.config.providersStatus.openai },
+        custom: { ...(this.config.providersStatus.custom || DEFAULT_PROVIDERS_STATUS.custom) }
       };
       if (data.needsServerKey) {
         nextStatus[targetProvider].configured = false;

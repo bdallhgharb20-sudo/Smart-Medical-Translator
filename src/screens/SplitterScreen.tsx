@@ -22,15 +22,12 @@ import {
 import { DocumentSplitPart } from '../types';
 import { libraryStorage } from '../core/storage/LibraryStorage';
 import { memoryManager } from '../core/device/MemoryManager';
-import * as pdfjsLib from 'pdfjs-dist';
+import { pdfjsLib, ensurePdfWorker } from '../core/pdf/pdfWorkerSetup';
 import mammoth from 'mammoth';
 import JSZip from 'jszip';
 import { jsPDF } from 'jspdf';
 
-// Configure local offline PDF.js worker
-if (typeof window !== 'undefined' && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.js';
-}
+ensurePdfWorker();
 
 interface SplitterScreenProps {
   initialFileName?: string;

@@ -44,12 +44,9 @@ import { memoryManager } from '../core/device/MemoryManager';
 import { aiSettingsService, getArabicContrastStyle, TranslationPreferences } from '../core/ai/AISettingsService';
 import { ServerTextViewerModal } from '../components/ServerTextViewerModal';
 import { ImageCropModal } from '../components/ImageCropModal';
-import * as pdfjsLib from 'pdfjs-dist';
+import { pdfjsLib, ensurePdfWorker } from '../core/pdf/pdfWorkerSetup';
 
-// Configure PDF.js worker with local offline asset (avoids CDN fetch & HTTP error)
-if (typeof window !== 'undefined') {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.js';
-}
+ensurePdfWorker();
 
 interface OCRScannerScreenProps {
   connectivity: AppConnectivityMode;

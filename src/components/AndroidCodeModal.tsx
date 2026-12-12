@@ -260,7 +260,10 @@ export const AndroidCodeModal: React.FC<AndroidCodeModalProps> = ({ isOpen, onCl
     return <Clock className="w-4 h-4 text-slate-500 shrink-0" />;
   };
 
-  const gofileHref = workflowStatus?.gofileUrl || buildStatus?.gofileUrl || 'https://gofile.io/d/zX8c1lwx';
+  const gofileHref =
+    workflowStatus?.gofileUrl ||
+    buildStatus?.gofileUrl ||
+    'https://github.com/bdallhgharb20-sudo/Smart-Medical-Translator/releases/latest';
   const steps = workflowStatus?.steps;
 
   return (

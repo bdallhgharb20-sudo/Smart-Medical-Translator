@@ -30,9 +30,10 @@ import { AIChatScreen } from './screens/AIChatScreen';
 
 import { aiSettingsService } from './core/ai/AISettingsService';
 import { offlineReadinessService } from './core/pwa/OfflineReadinessService';
+import { appPinService } from './core/security/AppPinService';
 import { AppConnectivityMode } from './types';
 import { checkBrowserAndNativeOnline } from './hooks/useOnlineStatus';
-import { ChevronRight, ArrowRight } from 'lucide-react';
+import { ChevronRight, ArrowRight, Lock, Unlock, Eye, EyeOff } from 'lucide-react';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabType>('home');
@@ -40,23 +41,50 @@ export default function App() {
   const [screenPayload, setScreenPayload] = useState<any>(null);
   const [chatSourceScreen, setChatSourceScreen] = useState<string>('home');
 
+  const [isAppLocked, setIsAppLocked] = useState<boolean>(() => appPinService.shouldShowLockScreen());
+  const [pinUnlockInput, setPinUnlockInput] = useState<string>('');
+  const [showPinUnlock, setShowPinUnlock] = useState<boolean>(false);
+  const [pinUnlockError, setPinUnlockError] = useState<string>('');
+  const [pinVerifying, setPinVerifying] = useState<boolean>(false);
+
   const [connectivity, setConnectivity] = useState<AppConnectivityMode>(() => {
+    const netUp = checkBrowserAndNativeOnline();
     if (typeof localStorage !== 'undefined') {
-      const saved = localStorage.getItem('smt_connectivity_mode');
-      if (saved === 'offline' || saved === 'online') return saved;
+      const forcedOffline = localStorage.getItem('smt_connectivity_forced_offline') === 'true';
+      if (forcedOffline) return 'offline';
     }
-    return checkBrowserAndNativeOnline() ? 'online' : 'offline';
+    return netUp ? 'online' : 'offline';
   });
+
   const handleToggleConnectivity = (nextMode: AppConnectivityMode) => {
     setConnectivity(nextMode);
     if (typeof localStorage !== 'undefined') {
       try {
         localStorage.setItem('smt_connectivity_mode', nextMode);
+        localStorage.setItem('smt_connectivity_forced_offline', nextMode === 'offline' ? 'true' : 'false');
       } catch {
         // ignore
       }
     }
   };
+
+  useEffect(() => {
+    const syncNetworkStatus = () => {
+      const forcedOffline =
+        typeof localStorage !== 'undefined' &&
+        localStorage.getItem('smt_connectivity_forced_offline') === 'true';
+      if (forcedOffline) return;
+      const netUp = checkBrowserAndNativeOnline();
+      setConnectivity(netUp ? 'online' : 'offline');
+    };
+    window.addEventListener('online', syncNetworkStatus);
+    window.addEventListener('offline', syncNetworkStatus);
+    return () => {
+      window.removeEventListener('online', syncNetworkStatus);
+      window.removeEventListener('offline', syncNetworkStatus);
+    };
+  }, []);
+
   const [fontSize, setFontSize] = useState<'normal' | 'medium' | 'large'>('normal');
 
   useEffect(() => {
@@ -162,9 +190,91 @@ export default function App() {
     }
   };
 
+  const handleUnlockApp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinUnlockError('');
+    setPinVerifying(true);
+    try {
+      const res = await appPinService.verifyPin(pinUnlockInput);
+      if (res.valid) {
+        setPinUnlockInput('');
+        setIsAppLocked(false);
+      } else {
+        setPinUnlockError(res.message);
+      }
+    } finally {
+      setPinVerifying(false);
+    }
+  };
+
   // Font scale class
   const fontClass =
     fontSize === 'large' ? 'text-[17px]' : fontSize === 'medium' ? 'text-[15.5px]' : 'text-[14px]';
+
+  if (isAppLocked) {
+    return (
+      <div
+        dir="rtl"
+        className={`min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex items-center justify-center p-4 ${fontClass}`}
+      >
+        <form
+          onSubmit={handleUnlockApp}
+          className="w-full max-w-sm bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-xl p-6 space-y-5 text-right"
+        >
+          <div className="flex items-center gap-3">
+            <div className="p-3 rounded-2xl bg-sky-100 dark:bg-sky-950 text-sky-600 dark:text-sky-400">
+              <Lock className="w-6 h-6" />
+            </div>
+            <div>
+              <h1 className="text-base font-extrabold text-slate-900 dark:text-white">المترجم الطبي الذكي</h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400">أدخل رمز الدخول لفتح التطبيق</p>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="smt-unlock-pin-input" className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+              رمز الدخول الشخصي (PIN):
+            </label>
+            <div className="relative">
+              <input
+                id="smt-unlock-pin-input"
+                type={showPinUnlock ? 'text' : 'password'}
+                dir="ltr"
+                autoFocus
+                value={pinUnlockInput}
+                onChange={(e) => {
+                  setPinUnlockInput(e.target.value);
+                  setPinUnlockError('');
+                }}
+                placeholder="أدخل الرمز..."
+                className="w-full px-4 py-3 pl-10 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-sm text-slate-900 dark:text-white outline-none focus:border-sky-500"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPinUnlock((s) => !s)}
+                className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1"
+                aria-label="إظهار أو إخفاء الرمز"
+              >
+                {showPinUnlock ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+            {pinUnlockError && (
+              <p className="text-xs font-bold text-rose-600 dark:text-rose-400">{pinUnlockError}</p>
+            )}
+          </div>
+
+          <button
+            type="submit"
+            disabled={pinVerifying}
+            className="w-full min-h-[44px] py-2.5 bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white rounded-xl text-sm font-bold flex items-center justify-center gap-2 transition-colors"
+          >
+            <Unlock className="w-4 h-4" />
+            <span>{pinVerifying ? 'جاري التحقق...' : 'فتح التطبيق'}</span>
+          </button>
+        </form>
+      </div>
+    );
+  }
 
   return (
     <div className={`min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col transition-colors ${fontClass}`}>
@@ -374,6 +484,10 @@ export default function App() {
             onOpenNightStudyModal={() => setNightStudyModalOpen(true)}
             onOpenAIKeyModal={() => setAiKeyModalOpen(true)}
             onNavigateTo={handleNavigateTo}
+            onRequestAppLock={() => {
+              appPinService.lockNow();
+              setIsAppLocked(appPinService.shouldShowLockScreen());
+            }}
           />
         )}
 

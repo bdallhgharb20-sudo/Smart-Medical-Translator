@@ -1,8 +1,6 @@
 {
-  "name": "Remix المترجم الطبي الذكي | Smart Medical Translator",
+  "name": "المترجم الطبي الذكي | Smart Medical Translator",
   "description": "تطبيق متكامل لطلاب الطب والعلوم الصحية للترجمة الطبية الثنائية، وترجمة الصور والملازم بالأسهم التوضيحية، وقاموس طبي شامل، وشرح وتلخيص المحاضرات دون إنترنت وعبر الذكاء الاصطناعي.",
   "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

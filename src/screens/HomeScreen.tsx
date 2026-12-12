@@ -242,16 +242,16 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             </div>
             <div className="flex flex-col gap-2">
               <a
-                href="https://gofile.io/d/zX8c1lwx"
+                href="https://github.com/bdallhgharb20-sudo/Smart-Medical-Translator/releases/latest"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="min-h-[44px] w-full px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
               >
                 <DownloadCloud className="w-4 h-4 shrink-0" />
-                <span>تحميل حزمة APK عبر GoFile</span>
+                <span>تحميل أحدث APK موقّع (v2.2.0)</span>
               </a>
               <div className="flex items-center gap-2">
-                <PWAInstallButton className="flex-1 min-h-[40px] justify-center" />
+                <PWAInstallButton onLightSurface className="flex-1 min-h-[40px] justify-center" />
                 <button
                   type="button"
                   onClick={() => onNavigateTo('offline_models')}
@@ -465,28 +465,14 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           </button>
 
           {/* 12. Split Document */}
-          <div
-            role="button"
-            tabIndex={0}
-            onClick={() => onNavigateTo('splitter')}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                onNavigateTo('splitter');
-              }
-            }}
-            className="min-h-[120px] cursor-pointer flex flex-col items-start p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-cyan-400 dark:hover:border-cyan-600 hover:shadow-sm transition-all text-right group relative focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
-          >
+          <div className="min-h-[120px] flex flex-col justify-between p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-cyan-400 dark:hover:border-cyan-600 hover:shadow-sm transition-all text-right relative">
             <div className="w-full flex items-center justify-between mb-3 gap-2">
               <div className="p-2.5 rounded-xl bg-cyan-50 dark:bg-cyan-950/60 text-cyan-600 dark:text-cyan-400">
                 <Scissors className="w-5 h-5" />
               </div>
               <button
                 type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  splitterFileInputRef.current?.click();
-                }}
+                onClick={() => splitterFileInputRef.current?.click()}
                 className="min-h-[32px] px-2.5 py-1 bg-cyan-600 hover:bg-cyan-700 text-white rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap"
                 title="فتح ملفات الهاتف مباشرة لاختيار ملزمة وتقسيمها"
               >
@@ -494,8 +480,14 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 <span>اختر ملفاً</span>
               </button>
             </div>
-            <span className="text-xs font-bold text-slate-900 dark:text-slate-100">قسّم الملزمة</span>
-            <span className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">تجزئة الملازم الكبيرة للمذاكرة والترجمة</span>
+            <button
+              type="button"
+              onClick={() => onNavigateTo('splitter')}
+              className="w-full flex flex-col items-start text-right focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 rounded-lg"
+            >
+              <span className="text-xs font-bold text-slate-900 dark:text-slate-100">قسّم الملزمة</span>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">تجزئة الملازم الكبيرة للمذاكرة والترجمة</span>
+            </button>
           </div>
 
           {/* 13. Medical Dictionary */}

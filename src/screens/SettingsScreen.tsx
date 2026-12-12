@@ -29,7 +29,9 @@ import {
   Check,
   AlertCircle,
   ExternalLink,
-  PackageCheck
+  PackageCheck,
+  EyeOff,
+  KeyRound
 } from 'lucide-react';
 import { DeviceProfile, PerformanceMode } from '../types';
 import { deviceCapabilityManager } from '../core/device/DeviceCapabilityManager';
@@ -54,6 +56,7 @@ import { memoryManager, MemorySnapshot } from '../core/device/MemoryManager';
 import { MemoryManagementModal } from '../components/MemoryManagementModal';
 import { ArabicTranslationAppearanceControls } from '../components/ArabicTranslationAppearanceControls';
 import { AIProvidersManagementSection } from '../components/AIProvidersManagementSection';
+import { appPinService } from '../core/security/AppPinService';
 import { resolveApiUrl } from '../core/api/apiUrl';
 import { Activity, Link2, GitBranch } from 'lucide-react';
 
@@ -71,6 +74,7 @@ interface SettingsScreenProps {
   onOpenNightStudyModal?: () => void;
   onOpenAIKeyModal?: () => void;
   onNavigateTo?: (screenKey: string) => void;
+  onRequestAppLock?: () => void;
 }
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
@@ -86,7 +90,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onToggleDimImages,
   onOpenNightStudyModal,
   onOpenAIKeyModal,
-  onNavigateTo
+  onNavigateTo,
+  onRequestAppLock
 }) => {
   const [profile, setProfile] = useState<DeviceProfile>(deviceCapabilityManager.getProfile());
   const [clearedNotice, setClearedNotice] = useState<boolean>(false);
@@ -115,6 +120,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   });
   const [githubReleaseChecking, setGithubReleaseChecking] = useState<boolean>(false);
   const [githubReleaseInfo, setGithubReleaseInfo] = useState<any>(null);
+  const [pinEnabled, setPinEnabled] = useState<boolean>(() => appPinService.isPinEnabled());
+  const [newPinInput, setNewPinInput] = useState<string>('');
+  const [pinConfirmInput, setPinConfirmInput] = useState<string>('');
+  const [showPinChars, setShowPinChars] = useState<boolean>(false);
+  const [pinBusy, setPinBusy] = useState<boolean>(false);
+  const [pinFeedback, setPinFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
     const unsubDev = deviceCapabilityManager.subscribe(p => setProfile(p));
@@ -236,6 +247,46 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const handleClearSearchHistory = () => {
     searchHistoryService.clearHistory();
     setHistoryCount(0);
+  };
+
+  const handleSavePin = async () => {
+    setPinFeedback(null);
+    if (!newPinInput.trim()) {
+      setPinFeedback({ type: 'error', text: 'يرجى إدخال رمز الدخول المطلوب (4 إلى 16 حرفاً أو رقماً).' });
+      return;
+    }
+    if (pinConfirmInput.trim() && newPinInput.trim() !== pinConfirmInput.trim()) {
+      setPinFeedback({ type: 'error', text: 'تأكيد رمز الدخول غير متطابق.' });
+      return;
+    }
+    setPinBusy(true);
+    try {
+      const res = await appPinService.setPin(newPinInput);
+      if (res.success) {
+        setPinEnabled(true);
+        setNewPinInput('');
+        setPinConfirmInput('');
+        setPinFeedback({ type: 'success', text: res.message });
+      } else {
+        setPinFeedback({ type: 'error', text: res.message });
+      }
+    } finally {
+      setPinBusy(false);
+    }
+  };
+
+  const handleDisablePin = async () => {
+    setPinBusy(true);
+    setPinFeedback(null);
+    try {
+      const res = await appPinService.disablePin();
+      setPinEnabled(false);
+      setNewPinInput('');
+      setPinConfirmInput('');
+      setPinFeedback({ type: res.success ? 'success' : 'error', text: res.message });
+    } finally {
+      setPinBusy(false);
+    }
   };
 
   const handleReindexDB = async () => {
@@ -420,12 +471,16 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               </div>
               <div>
                 <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
-                  تفضيلات النموذج والترجمة السريرية (Gemini &amp; OpenAI ChatGPT)
+                  تفضيلات النموذج والترجمة السريرية (Gemini / ChatGPT / مزود مخصص)
                 </h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                   {aiSettingsService.isCloudAvailable()
-                    ? `الخادم الوسيط الآمن جاهز بالنموذج (${aiConfig.model})`
-                    : 'يعمل التطبيق حالياً بالمحرك الطبي المحلي المدمج دون إنترنت مع أمان كامل عبر الخادم الوسيط.'}
+                    ? `محرك الذكاء الاصطناعي جاهز بالنموذج (${
+                        aiConfig.model === 'custom-provider'
+                          ? `${aiConfig.providersStatus?.custom?.label || 'مزود مخصص'} · ${aiConfig.providersStatus?.custom?.modelName || ''}`
+                          : aiConfig.model
+                      })`
+                    : 'يعمل التطبيق حالياً بالمحرك الطبي المحلي المدمج دون إنترنت؛ يمكنك إضافة أي مفتاح AI أعلاه دون تسجيل دخول.'}
                 </p>
                 <div className="flex flex-wrap items-center gap-2 text-[11px] mt-1 text-slate-600 dark:text-slate-300">
                   <span>
@@ -436,7 +491,14 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   <span aria-hidden="true">·</span>
                   <span>
                     ChatGPT (اختياري): <strong className={aiConfig.providersStatus?.openai?.configured ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'}>
-                      {aiConfig.providersStatus?.openai?.configured ? 'مفعّل' : 'اختياري - غير مفعّل'}
+                      {aiConfig.providersStatus?.openai?.configured ? 'مفعّل' : 'اختياري'}
+                    </strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {aiConfig.providersStatus?.custom?.label || 'مزود مخصص'}:{' '}
+                    <strong className={aiConfig.providersStatus?.custom?.configured ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'}>
+                      {aiConfig.providersStatus?.custom?.configured ? 'مفعّل' : 'اختياري'}
                     </strong>
                   </span>
                 </div>
@@ -484,24 +546,34 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     </option>
                   ))}
                 </optgroup>
+                <optgroup label="مزود ذكاء اصطناعي مخصص (DeepSeek / Groq / Claude / Ollama)">
+                  <option value="custom-provider">
+                    {aiConfig.providersStatus?.custom?.label || 'مزود مخصص'} ({aiConfig.providersStatus?.custom?.modelName || 'deepseek-chat'}){' '}
+                    {aiConfig.providersStatus?.custom?.configured ? '✓' : '(اختياري)'}
+                  </option>
+                </optgroup>
                 <optgroup label="الوضع المحلي">
                   <option value="offline_only">المحرك الطبي المحلي ومعجم حتّي فقط (أوفلاين 100%)</option>
                 </optgroup>
               </select>
             </div>
             <div className="flex items-end">
-              {!aiConfig.providersStatus?.gemini?.configured && !aiConfig.providersStatus?.openai?.configured ? (
+              {!aiConfig.providersStatus?.gemini?.configured &&
+              !aiConfig.providersStatus?.openai?.configured &&
+              !aiConfig.providersStatus?.custom?.configured ? (
                 <div className="w-full p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-[11px] text-amber-800 dark:text-amber-200 leading-relaxed">
-                  يعمل التطبيق حالياً بالمحرك الطبي المحلي دون إنترنت. يمكنك إضافة مفاتيح Gemini أو OpenAI مباشرة في قسم{' '}
-                  <strong>AI PROVIDERS &amp; API MANAGEMENT</strong> أعلاه مباشرة دون الحاجة لتسجيل الدخول.
+                  يعمل التطبيق حالياً بالمحرك الطبي المحلي دون إنترنت. يمكنك إضافة مفاتيح Gemini أو OpenAI أو أي مزود مخصص (DeepSeek / Groq / Claude) في قسم{' '}
+                  <strong>إدارة مفاتيح الذكاء الاصطناعي</strong> أعلاه مباشرة دون تسجيل الدخول.
                 </div>
               ) : (
                 <div className="w-full p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 text-[11px] text-emerald-800 dark:text-emerald-200 leading-relaxed">
-                  {aiConfig.providersStatus?.gemini?.configured && !aiConfig.providersStatus?.openai?.configured
-                    ? 'يعمل التطبيق بنشاط عبر Google Gemini (مفتاح OpenAI اختياري ويمكن إضافته أعلاه في أي وقت).'
-                    : !aiConfig.providersStatus?.gemini?.configured && aiConfig.providersStatus?.openai?.configured
-                    ? 'يعمل التطبيق بنشاط عبر OpenAI ChatGPT (تم التفعيل تلقائياً بدون الحاجة لمفتاح Gemini).'
-                    : 'كلا المزودين Gemini و OpenAI مفعّلان وجاهزان للتبديل الذكي التلقائي.'}
+                  {aiConfig.provider === 'custom' && aiConfig.providersStatus?.custom?.configured
+                    ? `يعمل التطبيق بنشاط عبر المزود المخصص: ${aiConfig.providersStatus.custom.label} (${aiConfig.providersStatus.custom.modelName}).`
+                    : aiConfig.providersStatus?.gemini?.configured && !aiConfig.providersStatus?.openai?.configured
+                      ? 'يعمل التطبيق بنشاط عبر Google Gemini (ويمكنك التبديل في أي وقت لأي مزود آخر).'
+                      : !aiConfig.providersStatus?.gemini?.configured && aiConfig.providersStatus?.openai?.configured
+                        ? 'يعمل التطبيق بنشاط عبر OpenAI ChatGPT (تم التفعيل تلقائياً بدون الحاجة لمفتاح Gemini).'
+                        : 'المزودات السحابية مفعّلة وجاهزة للتبديل الذكي التلقائي.'}
                 </div>
               )}
             </div>
@@ -770,13 +842,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
           <div className="flex flex-wrap items-center gap-3">
             <a
-              href="https://gofile.io/d/zX8c1lwx"
+              href="https://github.com/bdallhgharb20-sudo/Smart-Medical-Translator/releases/latest"
               target="_blank"
               rel="noopener noreferrer"
               className="px-4 py-2.5 min-h-[44px] bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs sm:text-sm font-bold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0"
             >
               <DownloadCloud className="w-4 h-4" />
-              <span>تحميل حزمة APK عبر GoFile</span>
+              <span>تحميل أحدث APK موقّع (v2.2.0)</span>
               <ExternalLink className="w-3.5 h-3.5" />
             </a>
 
@@ -1345,6 +1417,123 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
             يمكنك الضغط مطولاً على أي كلمة أو مصطلح طبي أو تظليل أي نص في أي صفحة داخل التطبيق لفتح قائمة السياق العائمة والنقر على <strong className="text-cyan-600 dark:text-cyan-400">"بحث في القاموس"</strong> لعرض التعريف السريري الفوري في نافذة منبثقة دون مغادرة صفحتك الحالية.
           </p>
+        </div>
+
+        {/* Optional App Lock / PIN Security Card */}
+        <div className="bg-white dark:bg-slate-900 rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+            <div className="flex items-center gap-2.5">
+              <div className="p-2 rounded-xl bg-amber-100 dark:bg-amber-950 text-amber-600 dark:text-amber-400">
+                <KeyRound className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <span>قفل التطبيق برمز مرور شخصي (اختياري 100%)</span>
+                  <span
+                    className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
+                      pinEnabled
+                        ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                        : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                    }`}
+                  >
+                    {pinEnabled ? 'مفعّل' : 'معطّل (افتراضي)'}
+                  </span>
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  لحماية ملاحظاتك ومكتبتك الطبية محلياً عند فتح التطبيق (منفصل تماماً عن مفاتيح AI وتسجيل الدخول)
+                </p>
+              </div>
+            </div>
+
+            {pinEnabled && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    appPinService.lockNow();
+                    onRequestAppLock?.();
+                  }}
+                  className="min-h-[38px] px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>قفل الشاشة الآن</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDisablePin}
+                  disabled={pinBusy}
+                  className="min-h-[38px] px-3 py-1.5 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 rounded-xl text-xs font-bold"
+                >
+                  إلغاء القفل
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div>
+              <label htmlFor="smt-new-pin" className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                {pinEnabled ? 'تغيير رمز الدخول (4-16 حرفاً أو رقماً):' : 'تعيين رمز دخول جديد (4-16 حرفاً أو رقماً):'}
+              </label>
+              <div className="relative">
+                <input
+                  id="smt-new-pin"
+                  type={showPinChars ? 'text' : 'password'}
+                  dir="ltr"
+                  value={newPinInput}
+                  onChange={(e) => setNewPinInput(e.target.value)}
+                  placeholder="مثال: 2026 أو Med26"
+                  className="w-full px-3.5 py-2.5 pl-10 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPinChars((s) => !s)}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1"
+                  aria-label="إظهار أو إخفاء رمز الدخول"
+                >
+                  {showPinChars ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="smt-confirm-pin" className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                تأكيد رمز الدخول (اختياري للسرعة):
+              </label>
+              <input
+                id="smt-confirm-pin"
+                type={showPinChars ? 'text' : 'password'}
+                dir="ltr"
+                value={pinConfirmInput}
+                onChange={(e) => setPinConfirmInput(e.target.value)}
+                placeholder="أعد كتابة الرمز للتأكيد"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleSavePin}
+              disabled={pinBusy}
+              className="min-h-[40px] px-4 py-2 bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5"
+            >
+              <Shield className="w-3.5 h-3.5" />
+              <span>{pinEnabled ? 'تحديث رمز القفل' : 'تفعيل قفل التطبيق'}</span>
+            </button>
+            {pinFeedback && (
+              <span
+                className={`text-xs font-bold ${
+                  pinFeedback.type === 'success'
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {pinFeedback.text}
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Privacy & Security */}

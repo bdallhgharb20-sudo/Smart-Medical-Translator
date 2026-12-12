@@ -11,6 +11,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Globe2,
   HelpCircle,
   Key,
   Lock,
@@ -38,6 +39,12 @@ import {
 } from '../core/ai/AIProviderManager';
 import { aiSettingsService } from '../core/ai/AISettingsService';
 import { isAndroidAppMode } from '../core/api/apiUrl';
+import {
+  CUSTOM_PROVIDER_PRESETS,
+  CustomProviderConfig,
+  CustomProviderProtocol,
+  isLocalCustomEndpoint
+} from '../core/ai/DirectClientAI';
 
 const OFFICIAL_URLS = {
   gemini: 'https://aistudio.google.com/app/apikey',
@@ -324,6 +331,14 @@ export const AIProvidersManagementSection: React.FC = () => {
   const [showCloudGuide, setShowCloudGuide] = useState<boolean>(false);
   const [serverTestBusy, setServerTestBusy] = useState<'gemini' | 'openai' | null>(null);
   const [serverTestNote, setServerTestNote] = useState<string>('');
+  const [customDraftCfg, setCustomDraftCfg] = useState<CustomProviderConfig>(
+    () => aiProviderManager.getSnapshot().customConfig
+  );
+  const [customDraftKey, setCustomDraftKey] = useState<string>('');
+  const [showCustomKey, setShowCustomKey] = useState<boolean>(false);
+  const [customBusy, setCustomBusy] = useState<'save' | 'test' | 'delete' | null>(null);
+  const [customFeedback, setCustomFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [confirmCustomDelete, setConfirmCustomDelete] = useState<boolean>(false);
 
   useEffect(() => {
     const unsub = aiProviderManager.subscribe((next) => {
@@ -332,6 +347,66 @@ export const AIProvidersManagementSection: React.FC = () => {
     });
     return unsub;
   }, []);
+
+  const handleApplyCustomPreset = (presetId: string) => {
+    const preset = CUSTOM_PROVIDER_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    const next: CustomProviderConfig = {
+      label: preset.label,
+      baseUrl: preset.baseUrl,
+      modelName: preset.modelName,
+      protocol: preset.protocol
+    };
+    setCustomDraftCfg(next);
+    aiProviderManager.updateCustomProviderConfig(next);
+    setCustomFeedback(null);
+  };
+
+  const handleSaveCustomProvider = async () => {
+    setCustomBusy('save');
+    setCustomFeedback(null);
+    const savedCfg = aiProviderManager.updateCustomProviderConfig(customDraftCfg);
+    const hasSavedSlot = Boolean(snap.slots.custom_1);
+    if (!customDraftKey.trim() && hasSavedSlot) {
+      const testRes = await aiProviderManager.testApiKey('custom_1', undefined, savedCfg);
+      setCustomBusy(null);
+      setCustomFeedback({
+        ok: testRes.success || testRes.status === 'untested',
+        text: testRes.success ? `تم تحديث إعدادات ${savedCfg.label}: ${testRes.message}` : testRes.message
+      });
+      return;
+    }
+    const res = await aiProviderManager.saveApiKey('custom_1', customDraftKey, true, savedCfg);
+    setCustomBusy(null);
+    setCustomFeedback({ ok: res.success, text: res.message });
+    if (res.success || res.slot) {
+      setCustomDraftKey('');
+      setShowCustomKey(false);
+    }
+  };
+
+  const handleTestCustomProvider = async () => {
+    setCustomBusy('test');
+    setCustomFeedback(null);
+    const savedCfg = aiProviderManager.updateCustomProviderConfig(customDraftCfg);
+    const candidate = customDraftKey.trim() ? customDraftKey.trim() : undefined;
+    const res = await aiProviderManager.testApiKey('custom_1', candidate, savedCfg);
+    setCustomBusy(null);
+    setCustomFeedback({ ok: res.success, text: res.message });
+  };
+
+  const handleDeleteCustomProvider = async () => {
+    if (!confirmCustomDelete) {
+      setConfirmCustomDelete(true);
+      return;
+    }
+    setCustomBusy('delete');
+    setConfirmCustomDelete(false);
+    const res = await aiProviderManager.deleteApiKey('custom_1');
+    setCustomBusy(null);
+    setCustomDraftKey('');
+    setCustomFeedback({ ok: res.success, text: res.message });
+  };
 
   const handleSaveDailyLimit = async () => {
     const parsed = Math.max(0, Math.floor(Number(dailyLimitInput) || 0));
@@ -349,7 +424,7 @@ export const AIProvidersManagementSection: React.FC = () => {
     setServerTestNote(res.message);
   };
 
-  const primaryKeySummary = (p: AIProviderType) => {
+  const primaryKeySummary = (p: 'gemini' | 'openai') => {
     const s1 = snap.slots[`${p}_1` as KeySlotId];
     const s2 = snap.slots[`${p}_2` as KeySlotId];
     const pri = p === 'gemini' ? snap.routing.geminiKeyPriority : snap.routing.openaiKeyPriority;
@@ -604,6 +679,191 @@ export const AIProvidersManagementSection: React.FC = () => {
           </div>
         </div>
 
+        {/* Custom AI Provider Card (DeepSeek, Groq, OpenRouter, Claude, Ollama) */}
+        <div className="p-4 rounded-2xl border border-indigo-200 dark:border-indigo-900/70 bg-indigo-50/20 dark:bg-indigo-950/10 space-y-3.5">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Globe2 className="w-5 h-5 text-indigo-600" />
+              <div>
+                <h4 className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white">
+                  مزود ذكاء اصطناعي آخر / مخصص (DeepSeek · Groq · OpenRouter · Claude · Ollama)
+                </h4>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  أضف أي مفتاح أو خادم OpenAI-Compatible أو Anthropic Claude واستخدمه مباشرة بدون تسجيل دخول
+                </p>
+              </div>
+            </div>
+
+            <div className="text-[11px] font-bold">
+              {snap.slots.custom_1 ? (
+                <span className={snap.slots.custom_1.status === 'valid' ? 'text-emerald-600 dark:text-emerald-400' : 'text-indigo-600 dark:text-indigo-400'}>
+                  {snap.slots.custom_1.status === 'valid' ? 'متصل ومفعّل' : `محفوظ (${snap.slots.custom_1.maskedKey})`}
+                </span>
+              ) : (
+                <span className="text-slate-400">غير مضاف (اختياري)</span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {CUSTOM_PROVIDER_PRESETS.map((preset) => {
+              const active = customDraftCfg.baseUrl === preset.baseUrl;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => handleApplyCustomPreset(preset.id)}
+                  className={`min-h-[34px] px-3 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                    active
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">اسم المزود:</label>
+              <input
+                type="text"
+                value={customDraftCfg.label}
+                onChange={(e) => setCustomDraftCfg((prev) => ({ ...prev, label: e.target.value }))}
+                placeholder="DeepSeek AI"
+                className="w-full min-h-[40px] px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">البروتوكول:</label>
+              <select
+                value={customDraftCfg.protocol}
+                onChange={(e) =>
+                  setCustomDraftCfg((prev) => ({
+                    ...prev,
+                    protocol: e.target.value as CustomProviderProtocol
+                  }))
+                }
+                className="w-full min-h-[40px] px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold text-slate-900 dark:text-slate-100"
+              >
+                <option value="openai_compatible">متوافق مع OpenAI (/v1/chat/completions)</option>
+                <option value="anthropic">Anthropic Claude (/v1/messages)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">رابط الـ API (Base URL):</label>
+              <input
+                type="url"
+                dir="ltr"
+                value={customDraftCfg.baseUrl}
+                onChange={(e) => setCustomDraftCfg((prev) => ({ ...prev, baseUrl: e.target.value }))}
+                placeholder="https://api.deepseek.com/v1"
+                className="w-full min-h-[40px] px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">اسم النموذج (Model):</label>
+              <input
+                type="text"
+                dir="ltr"
+                value={customDraftCfg.modelName}
+                onChange={(e) => setCustomDraftCfg((prev) => ({ ...prev, modelName: e.target.value }))}
+                placeholder="deepseek-chat"
+                className="w-full min-h-[40px] px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-slate-900 dark:text-slate-100"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-stretch gap-2">
+            <div className="relative flex-1">
+              <input
+                type={showCustomKey ? 'text' : 'password'}
+                value={customDraftKey}
+                onChange={(e) => {
+                  setCustomDraftKey(e.target.value);
+                  setCustomFeedback(null);
+                }}
+                dir="ltr"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={
+                  snap.slots.custom_1
+                    ? `محفوظ: ${snap.slots.custom_1.maskedKey} — أدخل مفتاحاً جديداً للاستبدال`
+                    : isLocalCustomEndpoint(customDraftCfg.baseUrl)
+                      ? 'اختياري للخادم المحلي Ollama أو أدخل مفتاحك'
+                      : 'sk-... / gsk_... / sk-or-... / sk-ant-...'
+                }
+                className="w-full min-h-[44px] pl-10 pr-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-slate-100 focus:border-indigo-500 outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setShowCustomKey((s) => !s)}
+                aria-label={showCustomKey ? 'إخفاء المفتاح المخصص' : 'إظهار المفتاح المخصص'}
+                className="absolute left-1 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                {showCustomKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleSaveCustomProvider}
+                disabled={customBusy !== null}
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>{customBusy === 'save' ? 'جاري الحفظ...' : 'حفظ واختبار المزود'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleTestCustomProvider}
+                disabled={customBusy !== null || (!customDraftKey.trim() && !snap.slots.custom_1 && !isLocalCustomEndpoint(customDraftCfg.baseUrl))}
+                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-indigo-500 text-slate-800 dark:text-slate-100 text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${customBusy === 'test' ? 'animate-spin' : ''}`} />
+                <span>اختبار الاتصال</span>
+              </button>
+
+              {snap.slots.custom_1 && (
+                <button
+                  type="button"
+                  onClick={handleDeleteCustomProvider}
+                  disabled={customBusy !== null}
+                  className={`min-h-[44px] px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1 border ${
+                    confirmCustomDelete
+                      ? 'bg-rose-600 text-white border-rose-600'
+                      : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                  }`}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{confirmCustomDelete ? 'تأكيد الحذف' : 'حذف'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {(customFeedback || snap.slots.custom_1?.statusMessage) && (
+            <div
+              className={`text-[11px] rounded-xl px-3 py-2 border ${
+                customFeedback
+                  ? customFeedback.ok
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                    : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {customFeedback ? customFeedback.text : snap.slots.custom_1?.statusMessage}
+            </div>
+          )}
+        </div>
+
         {/* 3. Independent AI Provider Manager Routing & Priority Controls */}
         <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
           <div className="flex items-center gap-2">
@@ -629,6 +889,7 @@ export const AIProvidersManagementSection: React.FC = () => {
               >
                 <option value="gemini">Gemini هو المزود الأساسي</option>
                 <option value="openai">OpenAI هو المزود الأساسي</option>
+                <option value="custom">المزود المخصص ({snap.customConfig.label})</option>
                 <option value="manual">الاختيار اليدوي للمزود</option>
               </select>
             </div>
@@ -649,6 +910,7 @@ export const AIProvidersManagementSection: React.FC = () => {
                 >
                   <option value="gemini">Google Gemini فقط</option>
                   <option value="openai">OpenAI ChatGPT فقط</option>
+                  <option value="custom">المزود المخصص فقط ({snap.customConfig.label})</option>
                 </select>
               </div>
             )}
@@ -777,7 +1039,7 @@ export const AIProvidersManagementSection: React.FC = () => {
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs tabular-nums">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs tabular-nums">
           <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-1">
             <span className="text-[11px] text-slate-500 block">حالة Google Gemini</span>
             <div className="flex items-center gap-1.5 font-extrabold">
@@ -825,6 +1087,27 @@ export const AIProvidersManagementSection: React.FC = () => {
           </div>
 
           <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-1">
+            <span className="text-[11px] text-slate-500 block">المزود المخصص</span>
+            <div className="flex items-center gap-1.5 font-extrabold">
+              {snap.diagnostics.customConnected ? (
+                <>
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                  <span className="text-emerald-700 dark:text-emerald-400">متصل</span>
+                </>
+              ) : (
+                <>
+                  <Globe2 className="w-4 h-4 text-indigo-500" />
+                  <span className="text-slate-600 dark:text-slate-300">
+                    {snap.diagnostics.customKeyCount > 0 ? 'محفوظ محلياً' : 'اختياري'}
+                  </span>
+                </>
+              )}
+            </div>
+            <span className="text-[11px] text-slate-500 block truncate">{snap.customConfig.label}</span>
+            <span className="text-[10px] text-slate-400 block truncate font-mono" dir="ltr">{snap.customConfig.modelName}</span>
+          </div>
+
+          <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-1">
             <span className="text-[11px] text-slate-500 block">المزود النشط مؤخراً</span>
             <span className="font-extrabold text-slate-900 dark:text-white block">
               {snap.diagnostics.lastActiveProvider || 'المحرك المحلي (أوفلاين)'}
@@ -858,7 +1141,7 @@ export const AIProvidersManagementSection: React.FC = () => {
                 تتبع الاستهلاك وحدود الطلبات اليومية الاختيارية
               </h3>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                أرقام الرموز والتكلفة هنا تقديرات تقريبية للمتابعة فقط وليست فواتير رسمية من Google أو OpenAI
+                أرقام الرموز والتكلفة هنا تقديرات تقريبية للمتابعة فقط وليست فواتير رسمية من مزودي الذكاء الاصطناعي
               </p>
             </div>
           </div>
@@ -890,7 +1173,7 @@ export const AIProvidersManagementSection: React.FC = () => {
           </div>
         )}
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs tabular-nums">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2.5 text-xs tabular-nums">
           <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
             <span className="text-[11px] text-slate-500 block">طلبات اليوم</span>
             <strong className="text-sm font-black text-slate-900 dark:text-white">
@@ -909,6 +1192,10 @@ export const AIProvidersManagementSection: React.FC = () => {
           <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
             <span className="text-[11px] text-slate-500 block">طلبات OpenAI</span>
             <strong className="text-sm font-black text-emerald-600 dark:text-emerald-400">{snap.usage.openaiRequests}</strong>
+          </div>
+          <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
+            <span className="text-[11px] text-slate-500 block">طلبات المخصص</span>
+            <strong className="text-sm font-black text-indigo-600 dark:text-indigo-400">{snap.usage.customRequests || 0}</strong>
           </div>
           <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
             <span className="text-[11px] text-slate-500 block">تقدير الرموز (Tokens)</span>

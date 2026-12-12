@@ -16,7 +16,7 @@ import {
   Loader2,
   AlertCircle
 } from 'lucide-react';
-import * as pdfjsLib from 'pdfjs-dist';
+import { pdfjsLib, ensurePdfWorker } from '../core/pdf/pdfWorkerSetup';
 import mammoth from 'mammoth';
 import { AppConnectivityMode } from '../types';
 import {
@@ -36,9 +36,7 @@ import { medicalTranslationEngine } from '../core/translation/MedicalTranslation
 import { localTranslationEngine } from '../core/translation/LocalTranslationEngine';
 import { InterlinearWordView, InterlinearWordToken } from '../components/InterlinearWordView';
 
-if (typeof window !== 'undefined') {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.js';
-}
+ensurePdfWorker();
 
 interface AIChatScreenProps {
   connectivity: AppConnectivityMode;
