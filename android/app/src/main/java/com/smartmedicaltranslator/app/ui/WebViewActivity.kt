@@ -33,13 +33,18 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.smartmedicaltranslator.app.SmartMedicalApp
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -55,11 +60,22 @@ class WebViewActivity : ComponentActivity() {
         const val PREFS_VAULT_NAME = "smt_secure_vault"
         const val PREFS_VAULT_KEY = "local_ai_vault_json"
         const val PREFS_VERSION_KEY = "last_installed_version_code"
+        const val PREFS_EXPORTS_KEY = "saved_exports_history_json"
+        const val EXPORT_SUBFOLDER = "SmartMedicalTranslator"
     }
+
+    private data class PendingFileTransfer(
+        val id: String,
+        val file: File,
+        val stream: BufferedOutputStream,
+        val safeName: String,
+        val mimeType: String
+    )
 
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private val httpExecutor: ExecutorService = Executors.newCachedThreadPool()
+    private val pendingTransfers = ConcurrentHashMap<String, PendingFileTransfer>()
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -84,9 +100,9 @@ class WebViewActivity : ComponentActivity() {
         @JavascriptInterface
         fun getAppVersion(): String {
             return try {
-                packageManager.getPackageInfo(packageName, 0).versionName ?: "2.2.0"
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "2.2.1"
             } catch (_: Exception) {
-                "2.2.0"
+                "2.2.1"
             }
         }
 
@@ -261,62 +277,390 @@ class WebViewActivity : ComponentActivity() {
             }
         }
 
+        private fun sanitizeExportName(filename: String): String {
+            return filename
+                .replace(Regex("[\\\\/:*?\"<>|]+"), "_")
+                .trim()
+                .ifEmpty { "SmartMedical_${System.currentTimeMillis()}.pdf" }
+        }
+
+        private fun recordExportHistory(
+            fileName: String,
+            savedPath: String,
+            displayPath: String,
+            uri: String,
+            sizeBytes: Long,
+            mimeType: String
+        ) {
+            try {
+                val prefs = getSharedPreferences(PREFS_VAULT_NAME, Context.MODE_PRIVATE)
+                val existingRaw = prefs.getString(PREFS_EXPORTS_KEY, "[]") ?: "[]"
+                val existing = try {
+                    JSONArray(existingRaw)
+                } catch (_: Exception) {
+                    JSONArray()
+                }
+                val entry = JSONObject().apply {
+                    put("fileName", fileName)
+                    put("savedPath", savedPath)
+                    put("displayPath", displayPath)
+                    put("uri", uri)
+                    put("sizeBytes", sizeBytes)
+                    put("mimeType", mimeType)
+                    put("savedAt", System.currentTimeMillis())
+                }
+                val updated = JSONArray().apply {
+                    put(entry)
+                    for (i in 0 until existing.length()) {
+                        if (length() >= 25) break
+                        val prev = existing.optJSONObject(i) ?: continue
+                        if (prev.optString("fileName") != fileName || prev.optString("uri") != uri) {
+                            put(prev)
+                        }
+                    }
+                }
+                prefs.edit().putString(PREFS_EXPORTS_KEY, updated.toString()).apply()
+            } catch (_: Exception) {
+                // ignore export metadata error
+            }
+        }
+
+        private fun persistTempFileToDownloads(srcFile: File, rawFilename: String, rawMime: String): JSONObject {
+            val out = JSONObject()
+            val safeName = sanitizeExportName(rawFilename)
+            val cleanMime = rawMime.ifBlank {
+                if (safeName.lowercase().endsWith(".pdf")) "application/pdf" else "application/octet-stream"
+            }
+            val totalBytes = srcFile.length()
+            if (!srcFile.exists() || totalBytes <= 0L) {
+                return out.apply {
+                    put("ok", false)
+                    put("error", "الملف الناتج فارغ (0 بايت) ولم يُكتب")
+                }
+            }
+
+            var savedUriStr = ""
+            var savedPath = "Downloads/$EXPORT_SUBFOLDER/$safeName"
+            var displayPath = "التنزيلات / $EXPORT_SUBFOLDER / $safeName"
+            var writtenOk = false
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val relPaths = listOf(
+                    "${Environment.DIRECTORY_DOWNLOADS}/$EXPORT_SUBFOLDER",
+                    Environment.DIRECTORY_DOWNLOADS
+                )
+                for (relPath in relPaths) {
+                    try {
+                        val resolver = contentResolver
+                        val values = ContentValues().apply {
+                            put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                            put(MediaStore.MediaColumns.MIME_TYPE, cleanMime)
+                            put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                            put(MediaStore.MediaColumns.IS_PENDING, 1)
+                        }
+                        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: continue
+                        resolver.openOutputStream(uri)?.use { os ->
+                            FileInputStream(srcFile).use { fis ->
+                                val buf = ByteArray(65536)
+                                var read: Int
+                                while (fis.read(buf).also { read = it } != -1) {
+                                    os.write(buf, 0, read)
+                                }
+                                os.flush()
+                            }
+                        } ?: throw IllegalStateException("تعذر فتح مسار الحفظ")
+                        values.clear()
+                        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        resolver.update(uri, values, null, null)
+
+                        savedUriStr = uri.toString()
+                        val subLabel = if (relPath.contains(EXPORT_SUBFOLDER)) EXPORT_SUBFOLDER else ""
+                        savedPath = if (subLabel.isNotEmpty()) "Downloads/$subLabel/$safeName" else "Downloads/$safeName"
+                        displayPath = if (subLabel.isNotEmpty()) {
+                            "التنزيلات / $subLabel / $safeName"
+                        } else {
+                            "التنزيلات / $safeName"
+                        }
+                        writtenOk = true
+                        break
+                    } catch (_: Exception) {
+                        // try fallback path below
+                    }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                val targetDir = File(publicDownloads, EXPORT_SUBFOLDER)
+                try {
+                    if (!targetDir.exists()) targetDir.mkdirs()
+                    if (targetDir.exists() && targetDir.canWrite()) {
+                        val destFile = File(targetDir, safeName)
+                        FileInputStream(srcFile).use { fis ->
+                            FileOutputStream(destFile).use { fos ->
+                                val buf = ByteArray(65536)
+                                var read: Int
+                                while (fis.read(buf).also { read = it } != -1) {
+                                    fos.write(buf, 0, read)
+                                }
+                                fos.flush()
+                            }
+                        }
+                        if (destFile.exists() && destFile.length() > 0L) {
+                            MediaScannerConnection.scanFile(
+                                this@WebViewActivity,
+                                arrayOf(destFile.absolutePath),
+                                arrayOf(cleanMime),
+                                null
+                            )
+                            val authority = "${applicationContext.packageName}.fileprovider"
+                            val fpUri = try {
+                                FileProvider.getUriForFile(this@WebViewActivity, authority, destFile).toString()
+                            } catch (_: Exception) {
+                                Uri.fromFile(destFile).toString()
+                            }
+                            savedUriStr = fpUri
+                            savedPath = destFile.absolutePath
+                            displayPath = "التنزيلات / $EXPORT_SUBFOLDER / $safeName"
+                            writtenOk = true
+                        }
+                    }
+                } catch (_: Exception) {
+                    // fall back to app-specific Downloads dir below
+                }
+            }
+
+            if (!writtenOk) {
+                try {
+                    val appDl = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+                    val subDir = File(appDl, EXPORT_SUBFOLDER)
+                    if (!subDir.exists()) subDir.mkdirs()
+                    val destFile = File(subDir, safeName)
+                    FileInputStream(srcFile).use { fis ->
+                        FileOutputStream(destFile).use { fos ->
+                            val buf = ByteArray(65536)
+                            var read: Int
+                            while (fis.read(buf).also { read = it } != -1) {
+                                fos.write(buf, 0, read)
+                            }
+                            fos.flush()
+                        }
+                    }
+                    if (destFile.exists() && destFile.length() > 0L) {
+                        val authority = "${applicationContext.packageName}.fileprovider"
+                        savedUriStr = try {
+                            FileProvider.getUriForFile(this@WebViewActivity, authority, destFile).toString()
+                        } catch (_: Exception) {
+                            Uri.fromFile(destFile).toString()
+                        }
+                        savedPath = destFile.absolutePath
+                        displayPath = "ملفات التطبيق (Downloads/$EXPORT_SUBFOLDER/$safeName)"
+                        writtenOk = true
+                    }
+                } catch (e: Exception) {
+                    return out.apply {
+                        put("ok", false)
+                        put("error", e.message ?: "تعذر الكتابة إلى التخزين")
+                    }
+                }
+            }
+
+            if (!writtenOk) {
+                return out.apply {
+                    put("ok", false)
+                    put("error", "تعذر حفظ الملف على وحدة التخزين المحلية")
+                }
+            }
+
+            recordExportHistory(safeName, savedPath, displayPath, savedUriStr, totalBytes, cleanMime)
+
+            runOnUiThread {
+                Toast.makeText(
+                    this@WebViewActivity,
+                    "تم حفظ الملف في: $displayPath",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+
+            return out.apply {
+                put("ok", true)
+                put("fileName", safeName)
+                put("savedPath", savedPath)
+                put("displayPath", displayPath)
+                put("uri", savedUriStr)
+                put("sizeBytes", totalBytes)
+            }
+        }
+
         @JavascriptInterface
-        fun saveBase64File(filename: String, mimeType: String, base64Data: String): String {
+        fun beginFileSave(transferId: String, filename: String, mimeType: String): String {
             val out = JSONObject()
             return try {
-                val safeName = filename
-                    .replace(Regex("[\\\\/:*?\"<>|]+"), "_")
-                    .trim()
-                    .ifEmpty { "SmartMedical_${System.currentTimeMillis()}.bin" }
-                val pureBase64 = if (base64Data.contains(",")) base64Data.substringAfter(",") else base64Data
-                val bytes = Base64.decode(pureBase64.trim(), Base64.DEFAULT)
-                val cleanMime = mimeType.ifBlank { "application/octet-stream" }
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
-                        put(MediaStore.MediaColumns.MIME_TYPE, cleanMime)
-                        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                        put(MediaStore.MediaColumns.IS_PENDING, 1)
-                    }
-                    val resolver = contentResolver
-                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                        ?: throw IllegalStateException("MediaStore URI failed")
-                    resolver.openOutputStream(uri)?.use { stream ->
-                        stream.write(bytes)
-                        stream.flush()
-                    } ?: throw IllegalStateException("Cannot open output stream")
-                    values.clear()
-                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    resolver.update(uri, values, null, null)
-                } else {
-                    @Suppress("DEPRECATION")
-                    val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                    if (!downloadsDir.exists()) downloadsDir.mkdirs()
-                    val destFile = File(downloadsDir, safeName)
-                    FileOutputStream(destFile).use { fos ->
-                        fos.write(bytes)
-                        fos.flush()
-                    }
-                    MediaScannerConnection.scanFile(this@WebViewActivity, arrayOf(destFile.absolutePath), arrayOf(cleanMime), null)
+                val safeId = transferId.replace(Regex("[^A-Za-z0-9_-]+"), "_").ifEmpty {
+                    "tx_${System.currentTimeMillis()}"
                 }
-
-                runOnUiThread {
-                    Toast.makeText(
-                        this@WebViewActivity,
-                        "تم حفظ الملف في التنزيلات: $safeName",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
+                val safeName = sanitizeExportName(filename)
+                val stagingDir = File(cacheDir, "pending_exports")
+                if (!stagingDir.exists()) stagingDir.mkdirs()
+                val tempFile = File(stagingDir, "${safeId}_$safeName")
+                if (tempFile.exists()) tempFile.delete()
+                val stream = BufferedOutputStream(FileOutputStream(tempFile), 65536)
+                pendingTransfers[safeId] = PendingFileTransfer(
+                    id = safeId,
+                    file = tempFile,
+                    stream = stream,
+                    safeName = safeName,
+                    mimeType = mimeType
+                )
                 out.put("ok", true)
-                out.put("savedPath", "Downloads/$safeName")
+                out.put("transferId", safeId)
                 out.toString()
             } catch (e: Exception) {
                 out.put("ok", false)
-                out.put("error", e.message ?: "File save failed")
+                out.put("error", e.message ?: "beginFileSave failed")
                 out.toString()
             }
+        }
+
+        @JavascriptInterface
+        fun appendFileChunk(transferId: String, base64Chunk: String): String {
+            val out = JSONObject()
+            return try {
+                val tx = pendingTransfers[transferId]
+                    ?: throw IllegalStateException("Transfer not found: $transferId")
+                val pure = if (base64Chunk.contains(",")) base64Chunk.substringAfter(",") else base64Chunk
+                if (pure.isNotEmpty()) {
+                    val decoded = Base64.decode(pure.trim(), Base64.DEFAULT)
+                    tx.stream.write(decoded)
+                }
+                out.put("ok", true)
+                out.toString()
+            } catch (e: Exception) {
+                out.put("ok", false)
+                out.put("error", e.message ?: "appendFileChunk failed")
+                out.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun finishFileSave(transferId: String): String {
+            val tx = pendingTransfers.remove(transferId)
+                ?: return JSONObject().apply {
+                    put("ok", false)
+                    put("error", "لم يتم العثور على جلسة الحفظ")
+                }.toString()
+            return try {
+                tx.stream.flush()
+                tx.stream.close()
+                val result = persistTempFileToDownloads(tx.file, tx.safeName, tx.mimeType)
+                tx.file.delete()
+                result.toString()
+            } catch (e: Exception) {
+                try {
+                    tx.stream.close()
+                } catch (_: Exception) {
+                }
+                tx.file.delete()
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "finishFileSave failed")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun saveBase64File(filename: String, mimeType: String, base64Data: String): String {
+            return try {
+                val safeName = sanitizeExportName(filename)
+                val pureBase64 = if (base64Data.contains(",")) base64Data.substringAfter(",") else base64Data
+                val bytes = Base64.decode(pureBase64.trim(), Base64.DEFAULT)
+                val stagingDir = File(cacheDir, "pending_exports")
+                if (!stagingDir.exists()) stagingDir.mkdirs()
+                val tempFile = File(stagingDir, "single_${System.currentTimeMillis()}_$safeName")
+                FileOutputStream(tempFile).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                }
+                val result = persistTempFileToDownloads(tempFile, safeName, mimeType)
+                tempFile.delete()
+                result.toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "File save failed")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun openSavedFile(uriOrPath: String, mimeType: String): Boolean {
+            return try {
+                val targetUri = resolveOpenableUri(uriOrPath) ?: return false
+                val cleanMime = mimeType.ifBlank { "application/pdf" }
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(targetUri, cleanMime)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val chooser = Intent.createChooser(intent, "فتح الملف عبر...").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(chooser)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun shareSavedFile(uriOrPath: String, mimeType: String): Boolean {
+            return try {
+                val targetUri = resolveOpenableUri(uriOrPath) ?: return false
+                val cleanMime = mimeType.ifBlank { "application/pdf" }
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = cleanMime
+                    putExtra(Intent.EXTRA_STREAM, targetUri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val chooser = Intent.createChooser(intent, "مشاركة الملف المترجم").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(chooser)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun listSavedExports(): String {
+            return try {
+                getSharedPreferences(PREFS_VAULT_NAME, Context.MODE_PRIVATE)
+                    .getString(PREFS_EXPORTS_KEY, "[]") ?: "[]"
+            } catch (_: Exception) {
+                "[]"
+            }
+        }
+
+        private fun resolveOpenableUri(uriOrPath: String): Uri? {
+            val trimmed = uriOrPath.trim()
+            if (trimmed.isEmpty()) return null
+            if (trimmed.startsWith("content://")) {
+                return Uri.parse(trimmed)
+            }
+            val filePath = if (trimmed.startsWith("file://")) {
+                Uri.parse(trimmed).path ?: trimmed
+            } else {
+                trimmed
+            }
+            val file = File(filePath)
+            if (file.exists()) {
+                return try {
+                    val authority = "${applicationContext.packageName}.fileprovider"
+                    FileProvider.getUriForFile(this@WebViewActivity, authority, file)
+                } catch (_: Exception) {
+                    Uri.fromFile(file)
+                }
+            }
+            return null
         }
 
         @JavascriptInterface
@@ -393,10 +737,37 @@ class WebViewActivity : ComponentActivity() {
 
         webView.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
             try {
+                val guessedName = URLUtil.guessFileName(url, contentDisposition, mimeType)
                 if (url.startsWith("data:", ignoreCase = true)) {
                     val base64Part = url.substringAfter(",")
-                    val guessedName = URLUtil.guessFileName(url, contentDisposition, mimeType)
                     AndroidNativeBridge().saveBase64File(guessedName, mimeType ?: "application/octet-stream", base64Part)
+                } else if (url.startsWith("blob:", ignoreCase = true)) {
+                    val uLit = JSONObject.quote(url)
+                    val nLit = JSONObject.quote(guessedName)
+                    val mLit = JSONObject.quote(mimeType ?: "application/pdf")
+                    val js = """
+                        (async function() {
+                          try {
+                            const res = await fetch($uLit);
+                            const blob = await res.blob();
+                            if (!blob || blob.size === 0 || !window.AndroidNative || !window.AndroidNative.beginFileSave) return;
+                            const txId = 'dl_' + Date.now();
+                            window.AndroidNative.beginFileSave(txId, $nLit, $mLit);
+                            const CHUNK = 192 * 1024;
+                            for (let offset = 0; offset < blob.size; offset += CHUNK) {
+                              const buf = await blob.slice(offset, Math.min(blob.size, offset + CHUNK)).arrayBuffer();
+                              const bytes = new Uint8Array(buf);
+                              let bin = '';
+                              for (let i = 0; i < bytes.length; i += 8192) {
+                                bin += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + 8192)));
+                              }
+                              window.AndroidNative.appendFileChunk(txId, btoa(bin));
+                            }
+                            window.AndroidNative.finishFileSave(txId);
+                          } catch (e) {}
+                        })();
+                    """.trimIndent()
+                    webView.evaluateJavascript(js, null)
                 } else if (url.startsWith("http://") || url.startsWith("https://")) {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                 }
@@ -557,6 +928,9 @@ class WebViewActivity : ComponentActivity() {
             perms.add(Manifest.permission.READ_MEDIA_IMAGES)
         } else {
             perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
         }
         val missing = perms.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED

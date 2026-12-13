@@ -116,8 +116,49 @@ export function clusterAnnotationsIntoLines(annotations: ImageAnnotationBox[]): 
 }
 
 /**
- * Finds the safest horizontal cut pixel Y inside [minY, maxY] where background pixels are brightest
- * and unbroken borders/diagrams are NOT intersected.
+ * Pure helper to determine whether a horizontal pixel scanline (luminance values 0..255)
+ * represents clean background / tinted slide whitespace vs dark text/diagram strokes.
+ */
+export function evaluateScanlineCutSafety(lums: ArrayLike<number>): {
+  inkRatio: number;
+  edgeRatio: number;
+  isCleanCut: boolean;
+} {
+  const n = lums.length;
+  if (n === 0) return { inkRatio: 0, edgeRatio: 0, isCleanCut: true };
+
+  // Estimate row background luminance via 80th percentile brightness so tinted/gradient slide headers work cleanly
+  const sorted = Array.from({ length: n }, (_, i) => lums[i]).sort((a, b) => a - b);
+  const bgLum = sorted[Math.min(n - 1, Math.floor(n * 0.82))];
+
+  let strokeCount = 0;
+  let edgeCount = 0;
+  let prev = lums[0];
+
+  for (let i = 0; i < n; i++) {
+    const lum = lums[i];
+    const diffFromBg = bgLum - lum;
+    const stepDelta = Math.abs(lum - prev);
+    prev = lum;
+
+    if (stepDelta > 30) {
+      edgeCount++;
+    }
+    // Count foreground stroke only when meaningfully darker than local slide background or crisp dark ink
+    if (diffFromBg > 34 || (lum < 155 && stepDelta > 18)) {
+      strokeCount++;
+    }
+  }
+
+  const inkRatio = strokeCount / n;
+  const edgeRatio = edgeCount / n;
+  const isCleanCut = inkRatio <= 0.045 && edgeRatio <= 0.05;
+  return { inkRatio, edgeRatio, isCleanCut };
+}
+
+/**
+ * Finds the safest horizontal cut pixel Y inside [minY, maxY] where background pixels are cleanest
+ * (supporting both white pages and tinted/gradient PowerPoint slides) and unbroken diagrams are NOT intersected.
  */
 function findSafestHorizontalCutPx(
   ctx: CanvasRenderingContext2D,
@@ -134,40 +175,44 @@ function findSafestHorizontalCutPx(
 
   try {
     const spanH = high - low;
-    const xStart = Math.round(width * 0.03);
-    const sampleW = Math.max(10, Math.round(width * 0.94));
+    // Sample central 84% horizontally so left vertical margin lines/bullets or right slide card borders do not block row cuts
+    const xStart = Math.round(width * 0.08);
+    const sampleW = Math.max(10, Math.round(width * 0.84));
     const imgData = ctx.getImageData(xStart, low, sampleW, spanH).data;
-    const stepX = Math.max(1, Math.floor(sampleW / 160));
+    const stepX = Math.max(1, Math.floor(sampleW / 180));
+    const sampleLen = Math.ceil(sampleW / stepX);
+    const rowLums = new Float32Array(sampleLen);
 
     let bestY = midY;
-    let bestInkRatio = 1.0;
+    let bestScore = Infinity;
+    let bestIsClean = false;
     let bestMidDist = Infinity;
 
     for (let dy = 0; dy < spanH; dy++) {
-      let darkCount = 0;
-      let totalSampled = 0;
       const rowOffset = dy * sampleW * 4;
+      let sIdx = 0;
       for (let dx = 0; dx < sampleW; dx += stepX) {
         const idx = rowOffset + dx * 4;
-        const lum = 0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2];
-        if (lum < 228) {
-          darkCount++;
-        }
-        totalSampled++;
+        rowLums[sIdx++] = 0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2];
       }
-      const inkRatio = totalSampled > 0 ? darkCount / totalSampled : 1;
+      const metrics = evaluateScanlineCutSafety(rowLums.subarray(0, sIdx));
+      const score = metrics.inkRatio + metrics.edgeRatio * 0.7;
       const absY = low + dy;
       const distMid = Math.abs(absY - midY);
-      if (inkRatio < bestInkRatio - 0.008 || (Math.abs(inkRatio - bestInkRatio) <= 0.008 && distMid < bestMidDist)) {
-        bestInkRatio = inkRatio;
+
+      if (
+        (metrics.isCleanCut && !bestIsClean) ||
+        (metrics.isCleanCut === bestIsClean &&
+          (score < bestScore - 0.008 || (Math.abs(score - bestScore) <= 0.008 && distMid < bestMidDist)))
+      ) {
+        bestScore = score;
+        bestIsClean = metrics.isCleanCut;
         bestY = absY;
         bestMidDist = distMid;
       }
     }
 
-    // Only cut horizontally if the horizontal scanline is predominantly clean whitespace (> 94% clean)
-    const isCleanBlankCut = bestInkRatio <= 0.06;
-    return { cutY: isCleanBlankCut ? bestY : midY, isCleanBlankCut };
+    return { cutY: bestIsClean ? bestY : midY, isCleanBlankCut: bestIsClean };
   } catch {
     return { cutY: midY, isCleanBlankCut: true };
   }
@@ -395,52 +440,58 @@ export function layoutArabicBandSlots(
     return Math.min(94, Math.max(2.4, (approxPx / Math.max(280, bandWidthPx)) * 100));
   };
 
-  const sortedItems = [...items].sort((a, b) => a.box.x - b.box.x);
+  const lineClusters = clusterAnnotationsIntoLines(items);
+  const effectiveClusters = lineClusters.length > 0 ? lineClusters : [{ items: [...items].sort((a, b) => a.box.x - b.box.x) }];
   const slots: PackedArabicSlot[] = [];
 
-  for (const ann of sortedItems) {
-    const rawGloss = (ann.arabicText || '').trim();
-    const isPhonetic = Boolean(ann.isPhoneticFallback || ann.needsReview || rawGloss.startsWith('نطق:'));
-    const displayText = isPhonetic && !rawGloss.startsWith('نطق:') ? `نطق: ${rawGloss}` : rawGloss;
+  for (const cluster of effectiveClusters) {
+    const clusterStartRow = subRowEnds.length;
+    const sortedItems = [...cluster.items].sort((a, b) => a.box.x - b.box.x);
 
-    const anchorXPct = Math.max(2, Math.min(98, ann.box.x + ann.box.width / 2));
-    const widthPct = measureWidthPct(displayText, isPhonetic);
-    const idealLeftPct = Math.max(marginPct, Math.min(100 - marginPct - widthPct, anchorXPct - widthPct / 2));
+    for (const ann of sortedItems) {
+      const rawGloss = (ann.arabicText || '').trim();
+      const isPhonetic = Boolean(ann.isPhoneticFallback || ann.needsReview || rawGloss.startsWith('نطق:'));
+      const displayText = isPhonetic && !rawGloss.startsWith('نطق:') ? `نطق: ${rawGloss}` : rawGloss;
 
-    // Try placing at exact anchor sub-row first; allow gentle nudge (<= 3.2%) or push cleanly to next sub-row
-    let chosenRow = -1;
-    let chosenLeftPct = idealLeftPct;
+      const anchorXPct = Math.max(2, Math.min(98, ann.box.x + ann.box.width / 2));
+      const widthPct = measureWidthPct(displayText, isPhonetic);
+      const idealLeftPct = Math.max(marginPct, Math.min(100 - marginPct - widthPct, anchorXPct - widthPct / 2));
 
-    for (let r = 0; r < subRowEnds.length; r++) {
-      const minStart = subRowEnds[r] + hGapPct;
-      if (idealLeftPct >= minStart) {
-        chosenRow = r;
-        chosenLeftPct = idealLeftPct;
-        break;
-      } else if (minStart - idealLeftPct <= 3.2 && minStart + widthPct <= 100 - marginPct) {
-        chosenRow = r;
-        chosenLeftPct = minStart;
-        break;
+      // Try placing within this line cluster's sub-rows first; nudge gently (<= 3.2%) or push cleanly to next sub-row
+      let chosenRow = -1;
+      let chosenLeftPct = idealLeftPct;
+
+      for (let r = clusterStartRow; r < subRowEnds.length; r++) {
+        const minStart = subRowEnds[r] + hGapPct;
+        if (idealLeftPct >= minStart) {
+          chosenRow = r;
+          chosenLeftPct = idealLeftPct;
+          break;
+        } else if (minStart - idealLeftPct <= 3.2 && minStart + widthPct <= 100 - marginPct) {
+          chosenRow = r;
+          chosenLeftPct = minStart;
+          break;
+        }
       }
-    }
 
-    if (chosenRow === -1) {
-      chosenRow = subRowEnds.length;
-      chosenLeftPct = idealLeftPct;
-      subRowEnds.push(chosenLeftPct + widthPct);
-    } else {
-      subRowEnds[chosenRow] = chosenLeftPct + widthPct;
-    }
+      if (chosenRow === -1) {
+        chosenRow = subRowEnds.length;
+        chosenLeftPct = idealLeftPct;
+        subRowEnds.push(chosenLeftPct + widthPct);
+      } else {
+        subRowEnds[chosenRow] = chosenLeftPct + widthPct;
+      }
 
-    slots.push({
-      ann,
-      displayText,
-      isPhonetic,
-      anchorXPct,
-      centerXPct: chosenLeftPct + widthPct / 2,
-      widthPct,
-      subRow: chosenRow
-    });
+      slots.push({
+        ann,
+        displayText,
+        isPhonetic,
+        anchorXPct,
+        centerXPct: chosenLeftPct + widthPct / 2,
+        widthPct,
+        subRow: chosenRow
+      });
+    }
   }
 
   const subRowsCount = Math.max(1, subRowEnds.length);

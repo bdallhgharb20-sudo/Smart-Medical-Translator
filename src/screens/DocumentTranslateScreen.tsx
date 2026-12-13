@@ -28,7 +28,10 @@ import {
   Volume2,
   BookCheck,
   Pause,
-  Database
+  Database,
+  Share2,
+  FolderOpen,
+  RefreshCw
 } from 'lucide-react';
 import { AppConnectivityMode, ImageAnnotationBox } from '../types';
 import { translationEngine } from '../core/translation/TranslationEngine';
@@ -43,7 +46,12 @@ import {
   layoutArabicBandSlots,
   PageHorizontalBandSlice
 } from '../core/layout/PdfInterlinearBandLayout';
-import { ExportManager } from '../core/export/ExportManager';
+import {
+  ExportManager,
+  SmartDownloadResult,
+  SavedExportRecord,
+  formatFileSizeArabic
+} from '../core/export/ExportManager';
 import { libraryStorage } from '../core/storage/LibraryStorage';
 import { largeDocumentBatchDB, StoredDocumentJob } from '../core/storage/LargeDocumentBatchDB';
 import { deviceCapabilityManager } from '../core/device/DeviceCapabilityManager';
@@ -122,6 +130,9 @@ export const DocumentTranslateScreen: React.FC<DocumentTranslateScreenProps> = (
   const [docError, setDocError] = useState<string>('');
   const [memoryPurgedMessage, setMemoryPurgedMessage] = useState<string>('');
   const [exportNotice, setExportNotice] = useState<string>('');
+  const [lastExportResult, setLastExportResult] = useState<SmartDownloadResult | null>(null);
+  const [savedExports, setSavedExports] = useState<SavedExportRecord[]>(() => ExportManager.listSavedExports());
+  const [showSavedExportsDrawer, setShowSavedExportsDrawer] = useState<boolean>(false);
   const [autoReadyForPdfExport, setAutoReadyForPdfExport] = useState<boolean>(false);
   const [isPaused, setIsPaused] = useState<boolean>(false);
   const [batchProgressInfo, setBatchProgressInfo] = useState<{
@@ -816,10 +827,47 @@ export const DocumentTranslateScreen: React.FC<DocumentTranslateScreenProps> = (
     await loadBufferData(sample.buffer, 'pdf', sample.fileName, jobTag);
   };
 
-  const handleDownloadRawSamplePdf = () => {
-    const downloadedName = downloadUntranslatedMedicalSamplePdf();
-    setExportNotice(`تم تنزيل الملزمة التجريبية الأصلية (غير مترجمة): ${downloadedName}`);
-    setTimeout(() => setExportNotice(''), 4000);
+  const refreshSavedExports = () => {
+    setSavedExports(ExportManager.listSavedExports());
+  };
+
+  const handleOpenSavedRecord = async (rec: SavedExportRecord) => {
+    const res = await ExportManager.openSavedExport(rec);
+    if (!res.ok && res.error) {
+      setDocError(res.error);
+    }
+  };
+
+  const handleShareSavedRecord = async (rec: SavedExportRecord) => {
+    const res = await ExportManager.shareSavedExport(rec);
+    if (!res.ok && res.error) {
+      setDocError(res.error);
+    }
+  };
+
+  const handleRedownloadSavedRecord = async (rec: SavedExportRecord) => {
+    const res = await ExportManager.redownloadSavedExport(rec);
+    refreshSavedExports();
+    if (res.ok) {
+      setLastExportResult(res);
+      setExportNotice(`تم إعادة تنزيل الملف في: ${res.displayPath} (${formatFileSizeArabic(res.sizeBytes)})`);
+    } else if (res.error) {
+      setDocError(res.error);
+    }
+  };
+
+  const handleDownloadRawSamplePdf = async () => {
+    setDocError('');
+    const res = await downloadUntranslatedMedicalSamplePdf();
+    refreshSavedExports();
+    if (res.ok) {
+      setLastExportResult(res);
+      setExportNotice(
+        `تم تنزيل الملزمة التجريبية الأصلية (${formatFileSizeArabic(res.sizeBytes)}) في: ${res.displayPath}`
+      );
+    } else {
+      setDocError(res.error || 'تعذر تنزيل الملزمة التجريبية على وحدة التخزين.');
+    }
   };
 
   // Process current page safely (including diagram OCR + educational word-by-word layers)
@@ -1100,6 +1148,7 @@ export const DocumentTranslateScreen: React.FC<DocumentTranslateScreenProps> = (
   const handleExportPDF = async () => {
     setIsTranslating(true);
     setExportNotice('');
+    setDocError('');
     try {
       const preparedPages = [...pages];
       for (let i = 0; i < preparedPages.length; i++) {
@@ -1145,10 +1194,32 @@ export const DocumentTranslateScreen: React.FC<DocumentTranslateScreenProps> = (
         includeWordUnderlines: false
       });
 
-      if (res.success) {
-        setExportNotice(`تم تحويل وتنزيل ${res.pagesExported} صفحة مترجمة كلمة بكلمة مع الحفاظ على الأصل (${res.filename})`);
-        setTimeout(() => setExportNotice(''), 5000);
+      refreshSavedExports();
+
+      if (res.success && res.sizeBytes > 0) {
+        const verifiedResult: SmartDownloadResult = {
+          ok: true,
+          filename: res.filename,
+          sizeBytes: res.sizeBytes,
+          displayPath: res.displayPath,
+          savedPath: res.savedPath,
+          uri: res.uri,
+          mimeType: 'application/pdf',
+          storageKind: res.storageKind
+        };
+        setLastExportResult(verifiedResult);
+        setExportNotice(
+          `تم تحويل وحفظ ${res.pagesExported} صفحة مترجمة (${formatFileSizeArabic(res.sizeBytes)}) في: ${res.displayPath}`
+        );
+      } else {
+        setLastExportResult(null);
+        setDocError(
+          res.error || 'تعذر حفظ ملف PDF المترجم على وحدة التخزين المحلية. تأكد من صلاحيات التخزين وحاول مرة أخرى.'
+        );
       }
+    } catch (err: any) {
+      setLastExportResult(null);
+      setDocError(err?.message || 'حدث خطأ أثناء تحويل أو حفظ ملف PDF المترجم.');
     } finally {
       setIsTranslating(false);
       setLoadingStatus('');
@@ -1156,7 +1227,7 @@ export const DocumentTranslateScreen: React.FC<DocumentTranslateScreenProps> = (
   };
 
   return (
-    <div className="pb-24 pt-4 px-3 sm:px-6 max-w-6xl mx-auto animate-fadeIn">
+    <div className="pb-24 pt-4 px-3 sm:px-6 max-w-6xl mx-auto animate-fadeIn overflow-x-hidden">
       
       <input type="file" ref={fileInputRef} onChange={handleFileUpload} accept=".pdf,.docx,.doc,.txt" className="hidden" />
 
@@ -1248,9 +1319,9 @@ export const DocumentTranslateScreen: React.FC<DocumentTranslateScreenProps> = (
         </label>
       </div>
 
-      {autoReadyForPdfExport && !isTranslating && (
+      {autoReadyForPdfExport && !isTranslating && !lastExportResult && !exportNotice && (
         <div className="mb-4 p-3.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-100 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-fadeIn">
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
             <span className="font-bold">
               تمت الترجمة التعليمية التلقائية لـ {pages.length} صفحة مع الرسومات كلمة بكلمة باللون الأحمر، وملف PDF المترجم جاهز للتنزيل.
@@ -1267,10 +1338,179 @@ export const DocumentTranslateScreen: React.FC<DocumentTranslateScreenProps> = (
         </div>
       )}
 
-      {exportNotice && (
-        <div className="mb-4 p-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 text-xs flex items-center gap-2.5 animate-fadeIn">
-          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-          <span className="font-bold">{exportNotice}</span>
+      {(exportNotice || lastExportResult) && (
+        <div
+          data-testid="verified-export-banner"
+          className="mb-4 p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-100 text-xs space-y-2.5 animate-fadeIn overflow-hidden"
+        >
+          <div className="flex items-start justify-between gap-2 min-w-0">
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 min-w-0 flex-1">
+                <p className="font-extrabold break-words">
+                  {exportNotice || `تم حفظ الملف: ${lastExportResult?.filename}`}
+                </p>
+                {lastExportResult && (
+                  <p className="text-[11px] text-emerald-800 dark:text-emerald-200 flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                    <span className="inline-flex items-start gap-1 font-bold break-all min-w-0">
+                      <FolderOpen className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span className="break-all">مكان الحفظ: {lastExportResult.displayPath}</span>
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums shrink-0">
+                      الحجم: {formatFileSizeArabic(lastExportResult.sizeBytes)}
+                    </span>
+                  </p>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setExportNotice('');
+                setLastExportResult(null);
+              }}
+              className="p-1 rounded-lg hover:bg-emerald-100 dark:hover:bg-emerald-900 text-emerald-700 dark:text-emerald-300 shrink-0"
+              aria-label="إغلاق إشعار التنزيل"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {lastExportResult && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() =>
+                  handleOpenSavedRecord({
+                    id: 'latest',
+                    fileName: lastExportResult.filename,
+                    savedPath: lastExportResult.savedPath,
+                    displayPath: lastExportResult.displayPath,
+                    uri: lastExportResult.uri,
+                    sizeBytes: lastExportResult.sizeBytes,
+                    mimeType: lastExportResult.mimeType,
+                    savedAt: Date.now(),
+                    storageKind: lastExportResult.storageKind
+                  })
+                }
+                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                <span>فتح الملف</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  handleShareSavedRecord({
+                    id: 'latest',
+                    fileName: lastExportResult.filename,
+                    savedPath: lastExportResult.savedPath,
+                    displayPath: lastExportResult.displayPath,
+                    uri: lastExportResult.uri,
+                    sizeBytes: lastExportResult.sizeBytes,
+                    mimeType: lastExportResult.mimeType,
+                    savedAt: Date.now(),
+                    storageKind: lastExportResult.storageKind
+                  })
+                }
+                className="px-3 py-1.5 bg-white dark:bg-slate-800 hover:bg-emerald-100 dark:hover:bg-slate-700 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-700 rounded-xl text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>مشاركة PDF</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  handleRedownloadSavedRecord({
+                    id: 'latest',
+                    fileName: lastExportResult.filename,
+                    savedPath: lastExportResult.savedPath,
+                    displayPath: lastExportResult.displayPath,
+                    uri: lastExportResult.uri,
+                    sizeBytes: lastExportResult.sizeBytes,
+                    mimeType: lastExportResult.mimeType,
+                    savedAt: Date.now(),
+                    storageKind: lastExportResult.storageKind
+                  })
+                }
+                className="px-3 py-1.5 bg-white dark:bg-slate-800 hover:bg-emerald-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>إعادة التنزيل</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Offline Saved Exports History */}
+      {savedExports.length > 0 && (
+        <div
+          data-testid="saved-exports-panel"
+          className="mb-4 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 px-4 py-3 text-xs"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setShowSavedExportsDrawer((prev) => !prev)}
+              className="flex items-center gap-2 font-bold text-slate-800 dark:text-slate-100"
+            >
+              <FolderOpen className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+              <span>الملفات المترجمة المحفوظة أوفلاين ({savedExports.length})</span>
+              <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                — Downloads / SmartMedicalTranslator
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSavedExportsDrawer((prev) => !prev)}
+              className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold whitespace-nowrap shrink-0"
+            >
+              {showSavedExportsDrawer ? 'إخفاء' : 'عرض الكل'}
+            </button>
+          </div>
+
+          {showSavedExportsDrawer && (
+            <div className="mt-3 space-y-2 border-t border-slate-100 dark:border-slate-800 pt-2.5">
+              {savedExports.slice(0, 6).map((rec) => (
+                <div
+                  key={rec.id}
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700"
+                >
+                  <div className="min-w-0">
+                    <div className="font-bold text-slate-900 dark:text-white truncate">{rec.fileName}</div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {rec.displayPath || rec.savedPath} · {formatFileSizeArabic(rec.sizeBytes)}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenSavedRecord(rec)}
+                      className="px-2.5 py-1 bg-sky-600 hover:bg-sky-700 text-white rounded-lg text-[11px] font-bold"
+                    >
+                      فتح
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleShareSavedRecord(rec)}
+                      className="px-2.5 py-1 bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-100 border border-slate-200 dark:border-slate-600 rounded-lg text-[11px] font-bold"
+                    >
+                      مشاركة
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRedownloadSavedRecord(rec)}
+                      className="px-2.5 py-1 bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-100 border border-slate-200 dark:border-slate-600 rounded-lg text-[11px] font-bold"
+                    >
+                      إعادة تنزيل
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -1657,13 +1897,20 @@ export const DocumentTranslateScreen: React.FC<DocumentTranslateScreenProps> = (
                 </div>
 
                 <div className="bg-slate-900 rounded-3xl p-2 sm:p-4 border border-slate-200 dark:border-slate-800 shadow-md overflow-auto">
-                  {visualDisplayView === 'overlay' && expandedBands.length > 0 ? (
+                  {(visualDisplayView === 'overlay' || visualDisplayView === 'split') && expandedBands.length > 0 ? (
                     <div
                       ref={visualSheetRef}
                       data-testid="pdf-expanded-interlinear-sheet"
                       style={{ width: `${Math.round(zoomScale * 100)}%` }}
-                      className="mx-auto bg-white rounded-xl overflow-hidden shadow-lg select-none transition-[width] duration-150"
+                      className="relative mx-auto bg-white rounded-xl overflow-hidden shadow-lg select-none transition-[width] duration-150"
                     >
+                      {visualDisplayView === 'split' && (
+                        <div
+                          className="absolute inset-y-0 z-30 w-0.5 bg-amber-400 pointer-events-none shadow-md"
+                          style={{ left: `${splitSliderPos}%` }}
+                        />
+                      )}
+
                       {expandedBands.map((band) => {
                         const effectiveSheetW = Math.max(320, visualContainerWidth);
                         const estimatedSliceRenderH = Math.max(12, Math.round((band.srcHeight / band.natWidth) * effectiveSheetW));
@@ -1672,6 +1919,10 @@ export const DocumentTranslateScreen: React.FC<DocumentTranslateScreenProps> = (
                           Math.round(((band.avgWordHeightPct / 100) * band.natHeight / band.natWidth) * effectiveSheetW)
                         );
                         const contrast = getArabicContrastStyle(arabicPrefs.arabicColor, false);
+                        const splitClipStyle =
+                          visualDisplayView === 'split'
+                            ? { clipPath: `inset(0 0 0 ${splitSliderPos}%)` }
+                            : undefined;
 
                         // If protected multi-line region (diagram/table): allow safe non-overlapping small labels inside free gaps only,
                         // and place any remaining dense labels safely in an independent strip underneath the figure.
@@ -1699,57 +1950,65 @@ export const DocumentTranslateScreen: React.FC<DocumentTranslateScreenProps> = (
                                 alt={`Page ${activePage.pageNumber} line ${band.bandIndex + 1}`}
                                 className="w-full h-auto block pointer-events-none"
                               />
-                              {safeOverlayItems.map((ann) => {
-                                const gloss = (ann.arabicText || '').trim();
-                                const isPhonetic = Boolean(ann.isPhoneticFallback || ann.needsReview || gloss.startsWith('نطق:'));
-                                const displayText = isPhonetic && !gloss.startsWith('نطق:') ? `نطق: ${gloss}` : gloss;
-                                const isSelected = selectedAnnotationId === ann.id;
-                                const wordHeightPx = ((ann.box.height / 100) * band.natHeight / band.natWidth) * effectiveSheetW;
-                                // Strictly smaller than original English height on fixed graphics
-                                const fixedFontPx = Math.max(
-                                  8,
-                                  Math.min(
-                                    Math.floor(wordHeightPx * 0.72),
-                                    Math.round(arabicPrefs.arabicFontSize * 0.56)
-                                  )
-                                );
-                                const calloutGlobalY = (ann.calloutPos.y / 100) * band.natHeight;
-                                const relTopPct = Math.max(2, Math.min(96, ((calloutGlobalY - band.srcY) / Math.max(1, band.srcHeight)) * 100));
-                                const fixedContrast = getArabicContrastStyle(arabicPrefs.arabicColor, true);
+                              {safeOverlayItems.length > 0 && (
+                                <div className="absolute inset-0" style={splitClipStyle}>
+                                  {safeOverlayItems.map((ann) => {
+                                    const gloss = (ann.arabicText || '').trim();
+                                    const isPhonetic = Boolean(ann.isPhoneticFallback || ann.needsReview || gloss.startsWith('نطق:'));
+                                    const displayText = isPhonetic && !gloss.startsWith('نطق:') ? `نطق: ${gloss}` : gloss;
+                                    const isSelected = selectedAnnotationId === ann.id;
+                                    const wordHeightPx = ((ann.box.height / 100) * band.natHeight / band.natWidth) * effectiveSheetW;
+                                    // Strictly smaller than original English height on fixed graphics
+                                    const fixedFontPx = Math.max(
+                                      8,
+                                      Math.min(
+                                        Math.floor(wordHeightPx * 0.72),
+                                        Math.round(arabicPrefs.arabicFontSize * 0.56)
+                                      )
+                                    );
+                                    const calloutGlobalY = (ann.calloutPos.y / 100) * band.natHeight;
+                                    const relTopPct = Math.max(2, Math.min(96, ((calloutGlobalY - band.srcY) / Math.max(1, band.srcHeight)) * 100));
+                                    const fixedContrast = getArabicContrastStyle(arabicPrefs.arabicColor, true);
 
-                                return (
-                                  <button
-                                    key={ann.id}
-                                    type="button"
-                                    onClick={() => setSelectedAnnotationId(ann.id)}
-                                    style={{
-                                      left: `${ann.calloutPos.x}%`,
-                                      top: `${relTopPct}%`,
-                                      transform: 'translate(-50%, -50%)',
-                                      color: arabicPrefs.arabicColor,
-                                      fontSize: `${fixedFontPx}px`,
-                                      textShadow: fixedContrast.textShadow,
-                                      backgroundColor: fixedContrast.backdropBg !== 'transparent' ? fixedContrast.backdropBg : undefined,
-                                      borderRadius: fixedContrast.backdropBg !== 'transparent' ? '3px' : undefined
-                                    }}
-                                    title={`${ann.text} ➔ ${displayText}`}
-                                    className={`arabic-translation-text absolute px-0.5 leading-none font-bold whitespace-nowrap inline-flex items-center gap-0.5 cursor-pointer ${
-                                      isSelected ? 'scale-110 z-30 underline' : 'z-20 hover:scale-105'
-                                    }`}
-                                    dir="rtl"
-                                  >
-                                    <span>{displayText}</span>
-                                    {isPhonetic && <AlertTriangle className="w-2.5 h-2.5 text-amber-500 shrink-0" />}
-                                  </button>
-                                );
-                              })}
+                                    return (
+                                      <button
+                                        key={ann.id}
+                                        type="button"
+                                        onClick={() => setSelectedAnnotationId(ann.id)}
+                                        style={{
+                                          left: `${ann.calloutPos.x}%`,
+                                          top: `${relTopPct}%`,
+                                          transform: 'translate(-50%, -50%)',
+                                          color: arabicPrefs.arabicColor,
+                                          fontSize: `${fixedFontPx}px`,
+                                          textShadow: fixedContrast.textShadow,
+                                          backgroundColor: fixedContrast.backdropBg !== 'transparent' ? fixedContrast.backdropBg : undefined,
+                                          borderRadius: fixedContrast.backdropBg !== 'transparent' ? '3px' : undefined
+                                        }}
+                                        title={`${ann.text} ➔ ${displayText}`}
+                                        className={`arabic-translation-text absolute px-0.5 leading-none font-bold whitespace-nowrap inline-flex items-center gap-0.5 cursor-pointer ${
+                                          isSelected ? 'scale-110 z-30 underline' : 'z-20 hover:scale-105'
+                                        }`}
+                                        dir="rtl"
+                                      >
+                                        <span>{displayText}</span>
+                                        {isPhonetic && <AlertTriangle className="w-2.5 h-2.5 text-amber-500 shrink-0" />}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
                             </div>
 
                             {/* Dedicated Non-Overlapping Interlinear Arabic Strip Directly Below Slice */}
                             {bandLayout.slots.length > 0 && (
                               <div
                                 data-testid="expanded-arabic-band"
-                                style={{ height: `${bandLayout.totalBandHeightPx}px`, minHeight: `${Math.max(20, estimatedSliceRenderH > 0 ? bandLayout.totalBandHeightPx : 20)}px` }}
+                                style={{
+                                  height: `${bandLayout.totalBandHeightPx}px`,
+                                  minHeight: `${Math.max(20, estimatedSliceRenderH > 0 ? bandLayout.totalBandHeightPx : 20)}px`,
+                                  ...splitClipStyle
+                                }}
                                 className="relative w-full bg-white border-b border-slate-100"
                               >
                                 {/* Light vertical leader tick indicators only when wrapped or shifted */}
@@ -1900,10 +2159,10 @@ export const DocumentTranslateScreen: React.FC<DocumentTranslateScreenProps> = (
                 )}
 
                 {(() => {
-                  const isFallbackOrSplit =
-                    visualDisplayView === 'split' ||
-                    (visualDisplayView === 'overlay' && expandedBands.length === 0);
-                  if (!isFallbackOrSplit) return null;
+                  const isFallbackOnly =
+                    (visualDisplayView === 'overlay' || visualDisplayView === 'split') &&
+                    expandedBands.length === 0;
+                  if (!isFallbackOnly) return null;
                   const overflowItems = (activePage.annotations || []).filter((ann) => {
                     if (ann.visible === false || ann.fitsInOriginalGap !== false) return false;
                     const gloss = (ann.arabicText || '').trim();

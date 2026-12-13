@@ -125,11 +125,12 @@ export async function extractPdfPageVisualAndWords(
     const tx = pdfjsLib.Util.transform(baseViewport.transform, item.transform);
     const originX = tx[4];
     const baselineY = tx[5];
+    const unitScale = Math.hypot(baseViewport.transform[0], baseViewport.transform[1]) || 1;
     const fontHeight = Math.max(
       7,
-      Math.hypot(tx[2], tx[3]) || Math.abs(item.height || 0) || 12
+      Math.hypot(tx[2], tx[3]) || Math.abs(item.height || 0) * unitScale || 12
     );
-    const itemWidth = Math.max(4, Math.abs(item.width || 0) || trimmedItem.length * fontHeight * 0.48);
+    const itemWidth = Math.max(4, Math.abs(item.width || 0) * unitScale || trimmedItem.length * fontHeight * 0.48);
     const topY = baselineY - fontHeight * 0.85;
 
     const pctItemX = Math.max(0, Math.min(99, (originX / baseViewport.width) * 100));

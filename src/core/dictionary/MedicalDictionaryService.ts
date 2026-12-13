@@ -222,6 +222,8 @@ export class MedicalDictionaryService {
 
     if (base.endsWith('ly') && base.length > 4) {
       add(base.slice(0, -2));
+      add(`${base.slice(0, -1)}e`);
+      add(`${base.slice(0, -2)}le`);
       if (base.endsWith('ily')) add(`${base.slice(0, -3)}y`);
       if (base.endsWith('ally')) add(base.slice(0, -2));
       if (base.endsWith('ally')) add(base.slice(0, -4));

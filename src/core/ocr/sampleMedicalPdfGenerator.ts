@@ -1,5 +1,5 @@
 import jsPDF from 'jspdf';
-import { downloadBlobSmart } from '../export/ExportManager';
+import { downloadBlobSmart, SmartDownloadResult } from '../export/ExportManager';
 
 export interface GeneratedSamplePdf {
   fileName: string;
@@ -314,11 +314,8 @@ export function generateUntranslatedMedicalSamplePdf(): GeneratedSamplePdf {
   };
 }
 
-export function downloadUntranslatedMedicalSamplePdf(): string {
+export async function downloadUntranslatedMedicalSamplePdf(): Promise<SmartDownloadResult> {
   const sample = generateUntranslatedMedicalSamplePdf();
-  if (typeof document !== 'undefined') {
-    const blob = new Blob([sample.buffer], { type: 'application/pdf' });
-    void downloadBlobSmart(blob, sample.fileName);
-  }
-  return sample.fileName;
+  const blob = new Blob([sample.buffer], { type: 'application/pdf' });
+  return downloadBlobSmart(blob, sample.fileName, { mimeType: 'application/pdf' });
 }

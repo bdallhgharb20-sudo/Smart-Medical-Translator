@@ -1,79 +1,698 @@
 import jsPDF from 'jspdf';
 import JSZip from 'jszip';
-import { TranslationResult, WordByWordBreakdown, LectureExplanation, LectureSummary, ImageAnnotationBox } from '../../types';
+import { ImageAnnotationBox } from '../../types';
 import { aiSettingsService, getArabicContrastStyle } from '../ai/AISettingsService';
 import {
   buildPageInterlinearBands,
   layoutArabicBandSlots,
   loadImageElementAsync
 } from '../layout/PdfInterlinearBandLayout';
-
 import { isAndroidAppMode } from '../api/apiUrl';
 
-export async function downloadBlobSmart(blob: Blob, filename: string): Promise<void> {
-  if (typeof window !== 'undefined' && isAndroidAppMode()) {
-    const saveNative = (window as any).AndroidNative?.saveBase64File;
-    if (typeof saveNative === 'function' && typeof FileReader !== 'undefined') {
-      try {
-        const base64 = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => {
-            const res = String(reader.result || '');
-            resolve(res.includes(',') ? res.split(',')[1] : res);
-          };
-          reader.onerror = () => reject(new Error('FileReader error'));
-          reader.readAsDataURL(blob);
-        });
-        saveNative(filename, blob.type || 'application/octet-stream', base64);
-        return;
-      } catch {
-        // Fallback to standard browser download below
+const OFFLINE_EXPORTS_STORAGE_KEY = 'smt_offline_exports_v1';
+const DEFAULT_CHUNK_SIZE_BYTES = 192 * 1024; // Multiple of 3 -> clean Base64 chunks with zero mid-stream padding
+
+export type ExportStorageKind = 'android_downloads' | 'android_app_files' | 'browser_download';
+
+export interface SmartDownloadResult {
+  ok: boolean;
+  filename: string;
+  sizeBytes: number;
+  displayPath: string;
+  savedPath: string;
+  uri: string;
+  mimeType: string;
+  storageKind: ExportStorageKind;
+  error?: string;
+}
+
+export interface SavedExportRecord {
+  id: string;
+  fileName: string;
+  savedPath: string;
+  displayPath: string;
+  uri: string;
+  sizeBytes: number;
+  mimeType: string;
+  savedAt: number;
+  storageKind?: ExportStorageKind;
+  hasCachedBlob?: boolean;
+}
+
+interface NativeSaveJsonResponse {
+  ok?: boolean;
+  fileName?: string;
+  savedPath?: string;
+  displayPath?: string;
+  uri?: string;
+  sizeBytes?: number;
+  error?: string;
+}
+
+const recentBlobCache = new Map<string, Blob>();
+
+function rememberCachedBlob(key: string, blob: Blob) {
+  if (!key) return;
+  if (recentBlobCache.has(key)) {
+    recentBlobCache.delete(key);
+  }
+  recentBlobCache.set(key, blob);
+  // Keep memory bounded to last 8 exported files
+  while (recentBlobCache.size > 8) {
+    const oldest = recentBlobCache.keys().next().value;
+    if (!oldest) break;
+    recentBlobCache.delete(oldest);
+  }
+}
+
+export function formatFileSizeArabic(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 بايت';
+  if (bytes < 1024) return `${bytes} بايت`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} كيلوبايت`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} ميجابايت`;
+}
+
+export function uint8ArrayToBase64(bytes: Uint8Array): string {
+  if (bytes.byteLength === 0) return '';
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  }
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    const sub = bytes.subarray(i, Math.min(bytes.length, i + step));
+    binary += String.fromCharCode.apply(null, Array.from(sub));
+  }
+  return btoa(binary);
+}
+
+/**
+ * Splits binary payload into self-contained valid Base64 chunks safe for Android WebView Binder IPC (< 256 KB per call).
+ */
+export function bytesToBase64Chunks(
+  bytes: Uint8Array,
+  chunkBytes: number = DEFAULT_CHUNK_SIZE_BYTES
+): string[] {
+  if (!bytes || bytes.byteLength === 0) return [];
+  const safeChunk = Math.max(3, Math.floor(chunkBytes / 3) * 3);
+  const chunks: string[] = [];
+  for (let offset = 0; offset < bytes.byteLength; offset += safeChunk) {
+    const end = Math.min(bytes.byteLength, offset + safeChunk);
+    chunks.push(uint8ArrayToBase64(bytes.subarray(offset, end)));
+  }
+  return chunks;
+}
+
+function sanitizeDownloadFilename(filename: string): string {
+  return (filename || 'SmartMedical_Document.pdf')
+    .replace(/[\\/:*?"<>|]+/g, '_')
+    .trim() || `SmartMedical_${Date.now()}.pdf`;
+}
+
+function parseNativeJson(raw: unknown): NativeSaveJsonResponse | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    return JSON.parse(raw) as NativeSaveJsonResponse;
+  } catch {
+    return null;
+  }
+}
+
+function readStoredExportRecords(): SavedExportRecord[] {
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(OFFLINE_EXPORTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistExportRecord(record: SavedExportRecord) {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const current = readStoredExportRecords().filter(
+      (item) => !(item.fileName === record.fileName && item.savedPath === record.savedPath && item.uri === record.uri)
+    );
+    const updated = [record, ...current].slice(0, 20);
+    localStorage.setItem(OFFLINE_EXPORTS_STORAGE_KEY, JSON.stringify(updated));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
+  if (typeof blob.arrayBuffer === 'function') {
+    const ab = await blob.arrayBuffer();
+    return new Uint8Array(ab);
+  }
+  if (typeof FileReader !== 'undefined') {
+    const ab = await new Promise<ArrayBuffer>((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(fr.result as ArrayBuffer);
+      fr.onerror = () => reject(new Error('تعذر قراءة بيانات الملف قبل التنزيل'));
+      fr.readAsArrayBuffer(blob);
+    });
+    return new Uint8Array(ab);
+  }
+  return new Uint8Array(0);
+}
+
+function isValidPdfSignature(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 5) return false;
+  return (
+    bytes[0] === 0x25 && // %
+    bytes[1] === 0x50 && // P
+    bytes[2] === 0x44 && // D
+    bytes[3] === 0x46 && // F
+    bytes[4] === 0x2d    // -
+  );
+}
+
+export async function downloadBlobSmart(
+  blob: Blob,
+  filename: string,
+  options?: { mimeType?: string; transferId?: string }
+): Promise<SmartDownloadResult> {
+  const safeFilename = sanitizeDownloadFilename(filename);
+  const inferredMime =
+    options?.mimeType ||
+    blob?.type ||
+    (safeFilename.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream');
+
+  if (!blob || blob.size <= 0) {
+    return {
+      ok: false,
+      filename: safeFilename,
+      sizeBytes: 0,
+      displayPath: '',
+      savedPath: '',
+      uri: '',
+      mimeType: inferredMime,
+      storageKind: isAndroidAppMode() ? 'android_downloads' : 'browser_download',
+      error: 'الملف الناتج فارغ (0 بايت) ولم يتم حفظه على الجهاز.'
+    };
+  }
+
+  let bytes: Uint8Array;
+  try {
+    bytes = await readBlobBytes(blob);
+  } catch (err: any) {
+    return {
+      ok: false,
+      filename: safeFilename,
+      sizeBytes: 0,
+      displayPath: '',
+      savedPath: '',
+      uri: '',
+      mimeType: inferredMime,
+      storageKind: isAndroidAppMode() ? 'android_downloads' : 'browser_download',
+      error: err?.message || 'تعذر قراءة بيانات الملف الناتج.'
+    };
+  }
+
+  if (bytes.byteLength <= 0) {
+    return {
+      ok: false,
+      filename: safeFilename,
+      sizeBytes: 0,
+      displayPath: '',
+      savedPath: '',
+      uri: '',
+      mimeType: inferredMime,
+      storageKind: isAndroidAppMode() ? 'android_downloads' : 'browser_download',
+      error: 'الملف الناتج فارغ (0 بايت) ولم يتم حفظه على الجهاز.'
+    };
+  }
+
+  const expectsPdf = safeFilename.toLowerCase().endsWith('.pdf') || inferredMime.toLowerCase().includes('pdf');
+  if (expectsPdf && !isValidPdfSignature(bytes)) {
+    return {
+      ok: false,
+      filename: safeFilename,
+      sizeBytes: bytes.byteLength,
+      displayPath: '',
+      savedPath: '',
+      uri: '',
+      mimeType: inferredMime,
+      storageKind: isAndroidAppMode() ? 'android_downloads' : 'browser_download',
+      error: 'تنسيق ملف PDF غير صالح (ترويسة PDF مفقودة).'
+    };
+  }
+
+  rememberCachedBlob(safeFilename, blob);
+
+  const globalObj: any = typeof window !== 'undefined' ? window : globalThis;
+  const bridge = globalObj?.AndroidNative;
+  const hasChunkedBridge =
+    bridge &&
+    typeof bridge.beginFileSave === 'function' &&
+    typeof bridge.appendFileChunk === 'function' &&
+    typeof bridge.finishFileSave === 'function';
+
+  if (hasChunkedBridge) {
+    const transferId = options?.transferId || `tx_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+    try {
+      const beginRaw = bridge.beginFileSave(transferId, safeFilename, inferredMime);
+      const beginRes = parseNativeJson(beginRaw);
+      if (beginRes && beginRes.ok === false) {
+        return {
+          ok: false,
+          filename: safeFilename,
+          sizeBytes: 0,
+          displayPath: '',
+          savedPath: '',
+          uri: '',
+          mimeType: inferredMime,
+          storageKind: 'android_downloads',
+          error: beginRes.error || 'تعذر بدء جلسة حفظ الملف على الأندرويد.'
+        };
       }
+
+      const chunks = bytesToBase64Chunks(bytes, DEFAULT_CHUNK_SIZE_BYTES);
+      for (let i = 0; i < chunks.length; i++) {
+        const chunkRaw = bridge.appendFileChunk(transferId, chunks[i]);
+        const chunkRes = parseNativeJson(chunkRaw);
+        if (chunkRes && chunkRes.ok === false) {
+          return {
+            ok: false,
+            filename: safeFilename,
+            sizeBytes: 0,
+            displayPath: '',
+            savedPath: '',
+            uri: '',
+            mimeType: inferredMime,
+            storageKind: 'android_downloads',
+            error: chunkRes.error || 'فشل إرسال جزء من الملف إلى وحدة التخزين.'
+          };
+        }
+        if (i > 0 && i % 6 === 0 && typeof setTimeout === 'function') {
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+
+      const finishRaw = bridge.finishFileSave(transferId);
+      const finishRes = parseNativeJson(finishRaw);
+      if (!finishRes || finishRes.ok !== true) {
+        return {
+          ok: false,
+          filename: safeFilename,
+          sizeBytes: 0,
+          displayPath: '',
+          savedPath: '',
+          uri: '',
+          mimeType: inferredMime,
+          storageKind: 'android_downloads',
+          error: finishRes?.error || 'تعذر إتمام حفظ الملف في مجلد التنزيلات.'
+        };
+      }
+
+      const finalBytes = Number(finishRes.sizeBytes || bytes.byteLength);
+      if (finalBytes <= 0) {
+        return {
+          ok: false,
+          filename: safeFilename,
+          sizeBytes: 0,
+          displayPath: '',
+          savedPath: '',
+          uri: '',
+          mimeType: inferredMime,
+          storageKind: 'android_downloads',
+          error: 'تم التحقق من الملف فوجد فارغاً (0 بايت).'
+        };
+      }
+
+      const finalName = finishRes.fileName || safeFilename;
+      const savedPath = finishRes.savedPath || `Downloads/SmartMedicalTranslator/${finalName}`;
+      const displayPath = finishRes.displayPath || `التنزيلات / SmartMedicalTranslator / ${finalName}`;
+      const uri = finishRes.uri || '';
+      const storageKind: ExportStorageKind =
+        displayPath.includes('ملفات التطبيق') || savedPath.includes('/Android/data/')
+          ? 'android_app_files'
+          : 'android_downloads';
+
+      rememberCachedBlob(uri || savedPath || finalName, blob);
+      persistExportRecord({
+        id: `${Date.now()}_${finalName}`,
+        fileName: finalName,
+        savedPath,
+        displayPath,
+        uri,
+        sizeBytes: finalBytes,
+        mimeType: inferredMime,
+        savedAt: Date.now(),
+        storageKind
+      });
+
+      return {
+        ok: true,
+        filename: finalName,
+        sizeBytes: finalBytes,
+        displayPath,
+        savedPath,
+        uri,
+        mimeType: inferredMime,
+        storageKind
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        filename: safeFilename,
+        sizeBytes: 0,
+        displayPath: '',
+        savedPath: '',
+        uri: '',
+        mimeType: inferredMime,
+        storageKind: 'android_downloads',
+        error: err?.message || 'حدث خطأ أثناء نقل الملف إلى ذاكرة الهاتف.'
+      };
     }
   }
-  if (typeof document === 'undefined') return;
+
+  // Legacy single-shot Android bridge fallback for small files (< 700 KB) if APK lacks chunked methods
+  if (bridge && typeof bridge.saveBase64File === 'function') {
+    if (bytes.byteLength > 700 * 1024) {
+      return {
+        ok: false,
+        filename: safeFilename,
+        sizeBytes: bytes.byteLength,
+        displayPath: '',
+        savedPath: '',
+        uri: '',
+        mimeType: inferredMime,
+        storageKind: 'android_downloads',
+        error: 'يتطلب الملف الكبير التحديث الأخير لواجهة الحفظ المجزأة على أندرويد.'
+      };
+    }
+    try {
+      const singleB64 = uint8ArrayToBase64(bytes);
+      const rawRes = bridge.saveBase64File(safeFilename, inferredMime, singleB64);
+      const parsed = parseNativeJson(rawRes);
+      if (parsed && parsed.ok === false) {
+        return {
+          ok: false,
+          filename: safeFilename,
+          sizeBytes: 0,
+          displayPath: '',
+          savedPath: '',
+          uri: '',
+          mimeType: inferredMime,
+          storageKind: 'android_downloads',
+          error: parsed.error || 'تعذر حفظ الملف عبر الأندرويد.'
+        };
+      }
+      const finalName = parsed?.fileName || safeFilename;
+      const savedPath = parsed?.savedPath || `Downloads/SmartMedicalTranslator/${finalName}`;
+      const displayPath = parsed?.displayPath || `التنزيلات / SmartMedicalTranslator / ${finalName}`;
+      const uri = parsed?.uri || '';
+      const finalBytes = Number(parsed?.sizeBytes || bytes.byteLength);
+
+      persistExportRecord({
+        id: `${Date.now()}_${finalName}`,
+        fileName: finalName,
+        savedPath,
+        displayPath,
+        uri,
+        sizeBytes: finalBytes,
+        mimeType: inferredMime,
+        savedAt: Date.now(),
+        storageKind: 'android_downloads'
+      });
+
+      return {
+        ok: true,
+        filename: finalName,
+        sizeBytes: finalBytes,
+        displayPath,
+        savedPath,
+        uri,
+        mimeType: inferredMime,
+        storageKind: 'android_downloads'
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        filename: safeFilename,
+        sizeBytes: 0,
+        displayPath: '',
+        savedPath: '',
+        uri: '',
+        mimeType: inferredMime,
+        storageKind: 'android_downloads',
+        error: err?.message || 'فشل حفظ الملف عبر الأندرويد.'
+      };
+    }
+  }
+
+  // Standard Desktop / Mobile Browser Download
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return {
+      ok: false,
+      filename: safeFilename,
+      sizeBytes: 0,
+      displayPath: '',
+      savedPath: '',
+      uri: '',
+      mimeType: inferredMime,
+      storageKind: 'browser_download',
+      error: 'بيئة العرض الحالية لا تدعم التنزيل المباشر.'
+    };
+  }
+
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = filename;
+  link.download = safeFilename;
+  link.rel = 'noopener';
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  setTimeout(() => {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+  }, 30000);
+
+  const displayPath = `مجلد التنزيلات بالمتصفح / ${safeFilename}`;
+  const savedPath = `Downloads/${safeFilename}`;
+
+  rememberCachedBlob(safeFilename, blob);
+  persistExportRecord({
+    id: `${Date.now()}_${safeFilename}`,
+    fileName: safeFilename,
+    savedPath,
+    displayPath,
+    uri: '',
+    sizeBytes: bytes.byteLength,
+    mimeType: inferredMime,
+    savedAt: Date.now(),
+    storageKind: 'browser_download'
+  });
+
+  return {
+    ok: true,
+    filename: safeFilename,
+    sizeBytes: bytes.byteLength,
+    displayPath,
+    savedPath,
+    uri: '',
+    mimeType: inferredMime,
+    storageKind: 'browser_download'
+  };
 }
 
 export class ExportManager {
-  /**
-   * Export text as a downloadable .txt file
-   */
-  public static exportTextFile(content: string, filename: string = 'medical_translation.txt') {
-    const safeName = filename.endsWith('.txt') ? filename : `${filename}.txt`;
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    void downloadBlobSmart(blob, safeName);
+  public static listSavedExports(): SavedExportRecord[] {
+    const merged: SavedExportRecord[] = [];
+    const seen = new Set<string>();
+
+    const globalObj: any = typeof window !== 'undefined' ? window : globalThis;
+    const listFn = globalObj?.AndroidNative?.listSavedExports;
+    if (typeof listFn === 'function') {
+      try {
+        const raw = listFn();
+        const parsed = JSON.parse(raw || '[]');
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (!item || !item.fileName) continue;
+            const key = `${item.fileName}|${item.uri || item.savedPath || ''}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            merged.push({
+              id: `${item.savedAt || Date.now()}_${item.fileName}`,
+              fileName: String(item.fileName),
+              savedPath: String(item.savedPath || ''),
+              displayPath: String(item.displayPath || item.savedPath || item.fileName),
+              uri: String(item.uri || ''),
+              sizeBytes: Number(item.sizeBytes || 0),
+              mimeType: String(item.mimeType || 'application/pdf'),
+              savedAt: Number(item.savedAt || Date.now()),
+              storageKind: String(item.displayPath || '').includes('ملفات التطبيق')
+                ? 'android_app_files'
+                : 'android_downloads',
+              hasCachedBlob: recentBlobCache.has(item.fileName) || recentBlobCache.has(String(item.uri || ''))
+            });
+          }
+        }
+      } catch {
+        // ignore native parse error
+      }
+    }
+
+    for (const rec of readStoredExportRecords()) {
+      const key = `${rec.fileName}|${rec.uri || rec.savedPath || ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({
+        ...rec,
+        hasCachedBlob: recentBlobCache.has(rec.fileName) || (rec.uri ? recentBlobCache.has(rec.uri) : false)
+      });
+    }
+
+    return merged.sort((a, b) => b.savedAt - a.savedAt).slice(0, 20);
+  }
+
+  public static async openSavedExport(record: SavedExportRecord): Promise<{ ok: boolean; error?: string }> {
+    const globalObj: any = typeof window !== 'undefined' ? window : globalThis;
+    const openFn = globalObj?.AndroidNative?.openSavedFile;
+    if (typeof openFn === 'function') {
+      const target = record.uri || record.savedPath;
+      if (target) {
+        try {
+          const opened = Boolean(openFn(target, record.mimeType || 'application/pdf'));
+          if (opened) return { ok: true };
+        } catch {
+          // fall through
+        }
+      }
+    }
+
+    const cached = recentBlobCache.get(record.uri || '') || recentBlobCache.get(record.fileName);
+    if (cached && typeof document !== 'undefined' && typeof URL !== 'undefined') {
+      const dl = await downloadBlobSmart(cached, record.fileName, { mimeType: record.mimeType });
+      return dl.ok
+        ? { ok: true }
+        : { ok: false, error: dl.error || 'تعذر فتح الملف المحفوظ.' };
+    }
+
+    return {
+      ok: false,
+      error: isAndroidAppMode()
+        ? `الملف محفوظ في: ${record.displayPath || record.savedPath} — افتحه من مدير الملفات إذا لم يتوفر عارض PDF مثبت.`
+        : 'انتهت صلاحية النسخة المؤقتة بالمتصفح بعد التحديث؛ أعد الضغط على "تحويل إلى PDF مترجم" لإعادة التوليد.'
+    };
+  }
+
+  public static async shareSavedExport(record: SavedExportRecord): Promise<{ ok: boolean; error?: string }> {
+    const globalObj: any = typeof window !== 'undefined' ? window : globalThis;
+    const shareFn = globalObj?.AndroidNative?.shareSavedFile;
+    if (typeof shareFn === 'function') {
+      const target = record.uri || record.savedPath;
+      if (target) {
+        try {
+          const shared = Boolean(shareFn(target, record.mimeType || 'application/pdf'));
+          if (shared) return { ok: true };
+        } catch {
+          // fall through
+        }
+      }
+    }
+
+    const cached = recentBlobCache.get(record.uri || '') || recentBlobCache.get(record.fileName);
+    if (cached && typeof navigator !== 'undefined' && typeof navigator.share === 'function' && typeof File !== 'undefined') {
+      try {
+        const file = new File([cached], record.fileName, { type: record.mimeType || 'application/pdf' });
+        const canShareFiles = typeof (navigator as any).canShare !== 'function' || (navigator as any).canShare({ files: [file] });
+        if (canShareFiles) {
+          await navigator.share({ title: record.fileName, files: [file] });
+          return { ok: true };
+        }
+      } catch {
+        // fallback below
+      }
+    }
+
+    if (cached) {
+      const dl = await downloadBlobSmart(cached, record.fileName, { mimeType: record.mimeType });
+      return dl.ok ? { ok: true } : { ok: false, error: dl.error };
+    }
+
+    return {
+      ok: false,
+      error: 'المشاركة غير مدعومة في هذا المتصفح، يمكنك العثور على الملف في: ' + (record.displayPath || record.savedPath)
+    };
+  }
+
+  public static async redownloadSavedExport(record: SavedExportRecord): Promise<SmartDownloadResult> {
+    const cached = recentBlobCache.get(record.uri || '') || recentBlobCache.get(record.fileName);
+    if (cached) {
+      return downloadBlobSmart(cached, record.fileName, { mimeType: record.mimeType });
+    }
+    return {
+      ok: false,
+      filename: record.fileName,
+      sizeBytes: record.sizeBytes || 0,
+      displayPath: record.displayPath || '',
+      savedPath: record.savedPath || '',
+      uri: record.uri || '',
+      mimeType: record.mimeType || 'application/pdf',
+      storageKind: record.storageKind || (isAndroidAppMode() ? 'android_downloads' : 'browser_download'),
+      error: isAndroidAppMode()
+        ? `الملف محفوظ بالفعل في: ${record.displayPath || record.savedPath}`
+        : 'أعد التوليد من زر "تحويل إلى PDF مترجم" لإعادة تنزيله.'
+    };
   }
 
   /**
-   * Export annotated canvas to PNG / JPG
+   * Export text as a downloadable .txt file
    */
-  public static exportCanvasImage(canvas: HTMLCanvasElement, filename: string = 'annotated_medical_diagram.png', format: 'image/png' | 'image/jpeg' = 'image/png') {
-    const dataUrl = canvas.toDataURL(format, 0.95);
-    if (typeof window !== 'undefined' && isAndroidAppMode() && typeof (window as any).AndroidNative?.saveBase64File === 'function') {
-      const b64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-      (window as any).AndroidNative.saveBase64File(filename, format, b64);
-      return;
+  public static async exportTextFile(
+    content: string,
+    filename: string = 'medical_translation.txt'
+  ): Promise<SmartDownloadResult> {
+    const safeName = filename.endsWith('.txt') ? filename : `${filename}.txt`;
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    return downloadBlobSmart(blob, safeName, { mimeType: 'text/plain' });
+  }
+
+  /**
+   * Export annotated canvas to PNG / JPG via verified chunked download
+   */
+  public static async exportCanvasImage(
+    canvas: HTMLCanvasElement,
+    filename: string = 'annotated_medical_diagram.png',
+    format: 'image/png' | 'image/jpeg' = 'image/png'
+  ): Promise<SmartDownloadResult> {
+    const blob = await new Promise<Blob | null>((resolve) => {
+      if (typeof canvas.toBlob === 'function') {
+        canvas.toBlob((b) => resolve(b), format, 0.95);
+      } else {
+        resolve(null);
+      }
+    });
+
+    if (blob && blob.size > 0) {
+      return downloadBlobSmart(blob, filename, { mimeType: format });
     }
-    const link = document.createElement('a');
-    link.href = dataUrl;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+
+    const dataUrl = canvas.toDataURL(format, 0.95);
+    const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+    const binStr = atob(base64);
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i++) {
+      bytes[i] = binStr.charCodeAt(i);
+    }
+    return downloadBlobSmart(new Blob([bytes], { type: format }), filename, { mimeType: format });
   }
 
   /**
    * Generates a clinical educational PDF document with full Arabic RTL support via high-DPI Canvas rendering
    */
-  public static exportEducationalPDF({
+  public static async exportEducationalPDF({
     title,
     originalText,
     translatedText,
@@ -87,7 +706,7 @@ export class ExportManager {
     extractedTerms?: { term: string; arabic: string; domain?: string }[];
     explanation?: string;
     summary?: string;
-  }) {
+  }): Promise<SmartDownloadResult> {
     const doc = new jsPDF({
       orientation: 'portrait',
       unit: 'mm',
@@ -96,13 +715,11 @@ export class ExportManager {
 
     const safeFilename = `${(title || 'medical_document').replace(/[\\/:*?"<>|\s]+/g, '_')}_translation.pdf`;
 
-    // Fallback for non-DOM environments
     if (typeof document === 'undefined') {
       doc.setFontSize(14);
       doc.text(title || 'Smart Medical Translator', 15, 20);
       if (originalText) doc.text(doc.splitTextToSize(originalText, 175), 15, 35);
-      doc.save(safeFilename);
-      return;
+      return downloadBlobSmart(doc.output('blob'), safeFilename, { mimeType: 'application/pdf' });
     }
 
     const PAGE_W = 1240;
@@ -144,7 +761,6 @@ export class ExportManager {
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, PAGE_W, PAGE_H);
 
-      // Top medical banner
       ctx.fillStyle = '#0284c7';
       ctx.fillRect(0, 0, PAGE_W, 128);
       ctx.fillStyle = '#ffffff';
@@ -168,7 +784,6 @@ export class ExportManager {
       }
     };
 
-    // Document Title & Date
     pageState.ctx.direction = 'rtl';
     pageState.ctx.textAlign = 'right';
     pageState.ctx.fillStyle = '#0f172a';
@@ -192,7 +807,6 @@ export class ExportManager {
       if (!body || !body.trim()) return;
       ensureSpace(95);
 
-      // Section bar
       pageState.ctx.fillStyle = opts.bg;
       pageState.ctx.fillRect(MARGIN, pageState.y - 34, CONTENT_W, 48);
       pageState.ctx.fillStyle = opts.headingColor;
@@ -202,7 +816,6 @@ export class ExportManager {
       pageState.ctx.fillText(heading, PAGE_W - MARGIN - 16, pageState.y);
       pageState.y += 46;
 
-      // Body lines
       pageState.ctx.fillStyle = '#1e293b';
       pageState.ctx.direction = opts.rtl ? 'rtl' : 'ltr';
       pageState.ctx.textAlign = opts.rtl ? 'right' : 'left';
@@ -282,7 +895,6 @@ export class ExportManager {
       });
     }
 
-    // Add pages and footers to PDF
     canvases.forEach((canvas, idx) => {
       const ctx = canvas.getContext('2d')!;
       ctx.direction = 'rtl';
@@ -298,24 +910,26 @@ export class ExportManager {
       canvas.height = 0;
     });
 
-    void downloadBlobSmart(doc.output('blob'), safeFilename);
+    return downloadBlobSmart(doc.output('blob'), safeFilename, { mimeType: 'application/pdf' });
   }
 
   /**
    * Generates and downloads the complete Android Studio project as a .zip file
    */
-  public static async exportAndroidProjectZip(files: { path: string; content: string }[], zipFilename: string = 'SmartMedicalTranslator_Android_Project.zip') {
+  public static async exportAndroidProjectZip(
+    files: { path: string; content: string }[],
+    zipFilename: string = 'SmartMedicalTranslator_Android_Project.zip'
+  ): Promise<SmartDownloadResult> {
     const zip = new JSZip();
 
-    // Add each project file in its proper relative path
-    files.forEach(file => {
-      // Clean path if it has notes in parentheses like "(Project)"
+    files.forEach((file) => {
       const cleanPath = file.path.replace(/\s*\(.*?\)/, '').trim();
       zip.file(cleanPath, file.content);
     });
 
-    // Add settings.gradle.kts
-    zip.file('settings.gradle.kts', `pluginManagement {
+    zip.file(
+      'settings.gradle.kts',
+      `pluginManagement {
     repositories {
         google()
         mavenCentral()
@@ -331,18 +945,22 @@ dependencyResolutionManagement {
 }
 rootProject.name = "SmartMedicalTranslator"
 include(":app")
-`);
+`
+    );
 
-    // Add gradle.properties
-    zip.file('gradle.properties', `org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+    zip.file(
+      'gradle.properties',
+      `org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
 android.useAndroidX=true
 android.enableJetifier=true
 kotlin.code.style=official
 android.nonTransitiveRClass=true
-`);
+`
+    );
 
-    // Add build instructions
-    zip.file('README_HOW_TO_BUILD_APK.md', `# كيفية تجميع ملف الـ APK (Build APK Guide)
+    zip.file(
+      'README_HOW_TO_BUILD_APK.md',
+      `# كيفية تجميع ملف الـ APK (Build APK Guide)
 
 ## الخطوة 1: فك ضغط هذا المجلد
 قم بفك ضغط ملف الـ ZIP في أي مجلد على جهازك.
@@ -357,41 +975,29 @@ android.nonTransitiveRClass=true
 - اضغط على: Build > Build Bundle(s) / APK(s) > Build APK(s)
 - سيتم إنشاء ملف الـ APK النهائي في المسار:
   app/build/outputs/apk/debug/app-debug.apk
-
-## تجميع مباشر عبر سطر الأوامر (Terminal):
-./gradlew assembleRelease
-أو
-./gradlew assembleDebug
-`);
+`
+    );
 
     const blob = await zip.generateAsync({ type: 'blob' });
-    await downloadBlobSmart(blob, zipFilename);
+    return downloadBlobSmart(blob, zipFilename, { mimeType: 'application/zip' });
   }
 
   /**
    * Export JSON data as a downloadable .json file
    */
-  public static exportJsonFile(data: any, filename: string = 'diagnostic_report.json') {
+  public static async exportJsonFile(
+    data: any,
+    filename: string = 'diagnostic_report.json'
+  ): Promise<SmartDownloadResult> {
     const jsonStr = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
     const safeName = filename.endsWith('.json') ? filename : `${filename}.json`;
     const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
-    void downloadBlobSmart(blob, safeName);
-  }
-
-  private static loadImageElement(src: string): Promise<HTMLImageElement> {
-    return new Promise((resolve, reject) => {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('تعذر تحميل طبقة الصورة الأصلية للتصدير'));
-      img.src = src;
-    });
+    return downloadBlobSmart(blob, safeName, { mimeType: 'application/json' });
   }
 
   /**
    * Composites an original page/diagram image with its independent Red Interlinear / Arrow Translation Overlay Layer
    * while preserving the Original Image Layer 100% untouched.
-   * Note: In Web runtime this generates multi-layer PDFs via jsPDF + Canvas; Android native uses iText 7 (PdfInterlinearTranslator.kt).
    */
   public static async exportLayeredPagesPDF({
     title,
@@ -426,14 +1032,23 @@ android.nonTransitiveRClass=true
       wordTokens?: { english: string; arabic: string; isMedicalTerm?: boolean }[];
     } | null>;
     onExportProgress?: (exported: number, total: number) => void;
-  }): Promise<{ success: boolean; filename: string; pagesExported: number }> {
+  }): Promise<{
+    success: boolean;
+    filename: string;
+    pagesExported: number;
+    sizeBytes: number;
+    displayPath: string;
+    savedPath: string;
+    uri: string;
+    storageKind: ExportStorageKind;
+    error?: string;
+  }> {
     const activePrefs = aiSettingsService.getPreferences();
     const resolvedColor = defaultColor || activePrefs.arabicColor || '#FF0000';
     const resolvedFontSize = arabicFontSize || activePrefs.arabicFontSize || 20;
     const safeFilename = `${(title || 'medical_layered').replace(/[\\/:*?"<>|\s]+/g, '_')}_layered.pdf`;
-    const firstOrient: 'portrait' | 'landscape' = 'portrait';
     const doc = new jsPDF({
-      orientation: firstOrient,
+      orientation: 'portrait',
       unit: 'mm',
       format: 'a4'
     });
@@ -441,8 +1056,18 @@ android.nonTransitiveRClass=true
     if (typeof document === 'undefined' || !pages || pages.length === 0) {
       doc.setFontSize(13);
       doc.text(title || 'Smart Medical Translator - Layered Export', 15, 20);
-      doc.save(safeFilename);
-      return { success: true, filename: safeFilename, pagesExported: 1 };
+      const dl = await downloadBlobSmart(doc.output('blob'), safeFilename, { mimeType: 'application/pdf' });
+      return {
+        success: dl.ok,
+        filename: dl.filename,
+        pagesExported: pages?.length || 1,
+        sizeBytes: dl.sizeBytes,
+        displayPath: dl.displayPath,
+        savedPath: dl.savedPath,
+        uri: dl.uri,
+        storageKind: dl.storageKind,
+        error: dl.error
+      };
     }
 
     let docHasFirstPage = false;
@@ -488,7 +1113,7 @@ android.nonTransitiveRClass=true
         const baseImg = await loadImageElementAsync(pageItem.imageDataUrl);
         const natW = baseImg.naturalWidth || 1600;
         const natH = baseImg.naturalHeight || 1200;
-        const visibleAnns = (pageItem.annotations || []).filter(a => a.visible !== false);
+        const visibleAnns = (pageItem.annotations || []).filter((a) => a.visible !== false);
 
         const targetW = pages.length > 60 ? 1240 : 1480;
         const isLandscape = natW > natH;
@@ -496,9 +1121,12 @@ android.nonTransitiveRClass=true
           ? Math.max(800, Math.round(targetW * (natH / natW) * 1.45))
           : Math.round(targetW * 1.414);
 
-        const hasCalloutStyle = visibleAnns.some(a => a.displayStyle === 'callout' || a.needsLeaderLine);
+        const hasInterlinearAnns = visibleAnns.some(
+          (a) => a.displayStyle !== 'callout' && !a.needsLeaderLine
+        );
+        const useFixedCalloutOnly = visibleAnns.length > 0 && !hasInterlinearAnns;
 
-        if (!hasCalloutStyle && visibleAnns.length > 0) {
+        if (!useFixedCalloutOnly && visibleAnns.length > 0) {
           // Adaptive Inter-Line Expansion Mode: preserve untouched original English row slices
           // and inject dedicated expanding whitespace strips underneath for collision-free Arabic translation.
           const { bands } = await buildPageInterlinearBands(pageItem.imageDataUrl, visibleAnns, {
@@ -528,11 +1156,11 @@ android.nonTransitiveRClass=true
             );
 
             const safeOverlayItems = band.isProtectedRegion
-              ? band.items.filter(a => a.fitsInOriginalGap === true)
+              ? band.items.filter((a) => a.fitsInOriginalGap === true)
               : [];
-            const safeOverlayIds = new Set(safeOverlayItems.map(a => a.id));
+            const safeOverlayIds = new Set(safeOverlayItems.map((a) => a.id));
             const belowStripItems = band.isProtectedRegion
-              ? band.items.filter(a => !safeOverlayIds.has(a.id))
+              ? band.items.filter((a) => !safeOverlayIds.has(a.id))
               : band.items;
 
             const bandLayout = layoutArabicBandSlots(
@@ -549,7 +1177,6 @@ android.nonTransitiveRClass=true
               outPage = createExpandedOutPage();
             }
 
-            // If an oversized protected figure is taller than an empty page, scale height proportionally to fit safely
             if (neededTotalH > maxOutPageH - 28 && outPage.y <= 24) {
               const singleCanvas = document.createElement('canvas');
               singleCanvas.width = targetW;
@@ -565,10 +1192,8 @@ android.nonTransitiveRClass=true
             const sliceTopY = outPage.y;
             const ctx = outPage.ctx;
 
-            // 1. Draw untouched original PDF slice
             ctx.drawImage(baseImg, 0, band.srcY, natW, band.srcHeight, 0, sliceTopY, targetW, destSliceH);
 
-            // 2. Render strictly smaller non-overlapping fixed labels only inside verified blank gaps of diagrams
             for (const ann of safeOverlayItems) {
               const gloss = (ann.arabicText || '').trim();
               if (!gloss) continue;
@@ -599,14 +1224,12 @@ android.nonTransitiveRClass=true
 
             outPage.y += destSliceH;
 
-            // 3. Draw dedicated white strip directly below the English slice with expanded Arabic translations
             if (bandLayout.slots.length > 0 && bandLayout.totalBandHeightPx > 0) {
               const bandTopY = outPage.y;
               ctx.save();
               ctx.fillStyle = '#ffffff';
               ctx.fillRect(0, bandTopY, targetW, bandLayout.totalBandHeightPx);
 
-              // Subtle bottom separator line for clean row scanning
               ctx.strokeStyle = '#f1f5f9';
               ctx.lineWidth = 1;
               ctx.beginPath();
@@ -626,7 +1249,6 @@ android.nonTransitiveRClass=true
                   slot.subRow * bandLayout.subRowHeightPx +
                   bandLayout.subRowHeightPx / 2;
 
-                // Subtle dotted leader guide tick only if wrapped to subRow > 0 or nudged
                 if (slot.subRow > 0 || Math.abs(slot.centerXPct - slot.anchorXPct) > 2.8) {
                   ctx.save();
                   ctx.strokeStyle = color;
@@ -666,16 +1288,17 @@ android.nonTransitiveRClass=true
           measureCanvas.height = 0;
           pushCanvasPageToPdf(outPage.canvas);
         } else {
-          // Fixed Diagram Callout Overlay Mode (leader lines + badges outside diagram boxes, fixed gaps kept smaller than original)
+          // Pure diagram callout overlay or un-annotated visual page
           const maxDim = pages.length > 60 ? 1500 : 2200;
           const scale = Math.min(maxDim / Math.max(natW, natH), Math.max(1, 1600 / Math.max(natW, natH)));
           const scaledW = Math.max(600, Math.round(natW * scale));
           const scaledH = Math.max(400, Math.round(natH * scale));
 
-          const canvas = document.createElement('canvas');
-          canvas.width = scaledW;
-          canvas.height = scaledH;
-          const ctx = canvas.getContext('2d')!;
+          const skippedInterlinear: ImageAnnotationBox[] = [];
+          const preliminaryCanvas = document.createElement('canvas');
+          preliminaryCanvas.width = scaledW;
+          preliminaryCanvas.height = scaledH;
+          const ctx = preliminaryCanvas.getContext('2d')!;
           ctx.drawImage(baseImg, 0, 0, scaledW, scaledH);
 
           const uiScale = scaledW / 1100;
@@ -685,7 +1308,10 @@ android.nonTransitiveRClass=true
             if (!gloss || gloss === ann.text.trim()) continue;
 
             const isInterlinear = ann.displayStyle === 'interlinear' && !ann.needsLeaderLine;
-            if (isInterlinear && ann.fitsInOriginalGap === false) continue;
+            if (isInterlinear && ann.fitsInOriginalGap === false) {
+              skippedInterlinear.push(ann);
+              continue;
+            }
 
             ctx.save();
             const color = ann.color || resolvedColor;
@@ -762,10 +1388,38 @@ android.nonTransitiveRClass=true
             ctx.restore();
           }
 
-          pushCanvasPageToPdf(canvas);
+          if (skippedInterlinear.length > 0) {
+            const stripLayout = layoutArabicBandSlots(skippedInterlinear, scaledW, resolvedFontSize, 16, ctx);
+            if (stripLayout.slots.length > 0 && stripLayout.totalBandHeightPx > 0) {
+              const expandedCanvas = document.createElement('canvas');
+              expandedCanvas.width = scaledW;
+              expandedCanvas.height = scaledH + stripLayout.totalBandHeightPx + 12;
+              const eCtx = expandedCanvas.getContext('2d')!;
+              eCtx.fillStyle = '#ffffff';
+              eCtx.fillRect(0, 0, expandedCanvas.width, expandedCanvas.height);
+              eCtx.drawImage(preliminaryCanvas, 0, 0);
+              for (const slot of stripLayout.slots) {
+                const color = slot.ann.color || resolvedColor;
+                const cx = (slot.centerXPct / 100) * scaledW;
+                const cy = scaledH + 6 + slot.subRow * stripLayout.subRowHeightPx + stripLayout.subRowHeightPx / 2;
+                eCtx.font = `bold ${stripLayout.effectiveFontPx}px "Noto Sans Arabic", Cairo, Arial, sans-serif`;
+                eCtx.textAlign = 'center';
+                eCtx.textBaseline = 'middle';
+                eCtx.direction = 'rtl';
+                eCtx.fillStyle = color;
+                eCtx.fillText(slot.displayText, cx, cy);
+              }
+              preliminaryCanvas.width = 0;
+              preliminaryCanvas.height = 0;
+              pushCanvasPageToPdf(expandedCanvas);
+              continue;
+            }
+          }
+
+          pushCanvasPageToPdf(preliminaryCanvas);
         }
       } else {
-        // Digital text / DOCX / digital PDF: render Original Word Layer + Red Underline + Red Interlinear Arabic below each word
+        // Digital text / DOCX: render Original Word Layer + Red Interlinear Arabic below each word
         const PAGE_W = 1240;
         const PAGE_H = 1754;
         const MARGIN = 68;
@@ -797,9 +1451,8 @@ android.nonTransitiveRClass=true
             : (pageItem.originalText || '')
                 .split(/\s+/)
                 .filter(Boolean)
-                .map(w => ({ english: w, arabic: w, isMedicalTerm: false }));
+                .map((w) => ({ english: w, arabic: w, isMedicalTerm: false }));
 
-        // Render word-by-word LTR interlinear flow with automatic vertical step scaling for 14-32px
         const textArabicPx = Math.max(14, Math.min(30, Math.round(resolvedFontSize * 0.95)));
         const textContrast = getArabicContrastStyle(resolvedColor, true);
         let cursorX = MARGIN;
@@ -824,14 +1477,12 @@ android.nonTransitiveRClass=true
 
           const centerX = cursorX + slotW / 2;
 
-          // English word layer
           pageState.ctx.direction = 'ltr';
           pageState.ctx.textAlign = 'center';
           pageState.ctx.fillStyle = '#0f172a';
           pageState.ctx.font = 'bold 21px Arial, sans-serif';
           pageState.ctx.fillText(tok.english, centerX, pageState.y);
 
-          // Underline directly beneath the English word (only if explicitly enabled)
           if (includeWordUnderlines) {
             pageState.ctx.strokeStyle = resolvedColor;
             pageState.ctx.lineWidth = 2.4;
@@ -841,7 +1492,6 @@ android.nonTransitiveRClass=true
             pageState.ctx.stroke();
           }
 
-          // Arabic gloss directly beneath English word without intersecting baseline
           if (arText && arText !== tok.english) {
             pageState.ctx.direction = 'rtl';
             pageState.ctx.textAlign = 'center';
@@ -862,7 +1512,6 @@ android.nonTransitiveRClass=true
 
         pageState.y += ROW_STEP_Y + 18;
 
-        // Sentence translation & Explanation on same page if space permits
         const writeRtlBlock = (heading: string, text: string, bg: string, headingColor: string) => {
           if (!text || !text.trim()) return;
           if (pageState.y > PAGE_H - 180) {
@@ -923,9 +1572,8 @@ android.nonTransitiveRClass=true
       }
     }
 
-    // Optional appendix for image pages that also carry full sentence translations/explanations
     if (includeAppendix) {
-      const imageSummaryPages = pages.filter(p => p.imageDataUrl && (p.translatedText || p.explanation));
+      const imageSummaryPages = pages.filter((p) => p.imageDataUrl && (p.translatedText || p.explanation));
       for (const sp of imageSummaryPages) {
         const PAGE_W = 1240;
         const PAGE_H = 1754;
@@ -978,12 +1626,19 @@ android.nonTransitiveRClass=true
       }
     }
 
-    await downloadBlobSmart(doc.output('blob'), safeFilename);
+    const pdfBlob = doc.output('blob');
+    const dl = await downloadBlobSmart(pdfBlob, safeFilename, { mimeType: 'application/pdf' });
+
     return {
-      success: true,
-      filename: safeFilename,
-      pagesExported: pages.length
+      success: dl.ok,
+      filename: dl.filename,
+      pagesExported: pages.length,
+      sizeBytes: dl.sizeBytes,
+      displayPath: dl.displayPath,
+      savedPath: dl.savedPath,
+      uri: dl.uri,
+      storageKind: dl.storageKind,
+      error: dl.error
     };
   }
 }
-
